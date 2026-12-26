@@ -3226,6 +3226,18 @@ class CliExecutionTimeout(ValueError):
     pass
 
 
+def _wait_for_cli_output(proc, idle_timeout, last_output):
+    while True:
+        remaining = last_output() + idle_timeout - time.monotonic()
+        if remaining <= 0:
+            raise subprocess.TimeoutExpired("CLI", idle_timeout)
+        try:
+            return proc.wait(timeout=remaining)
+        except subprocess.TimeoutExpired:
+            if time.monotonic() - last_output() >= idle_timeout:
+                raise
+
+
 def execute_cli_agent(
     executor: str,
     prompt: str,
@@ -3243,6 +3255,7 @@ def execute_cli_agent(
     resume_session_id: str = "",
     include_codex_stderr: bool = False,
     conflict_codex: bool = False,
+    idle_timeout: int | None = None,
 ) -> dict:
     """Execute a CLI agent supporting streaming output, readonly mode, and process callbacks."""
     agent_def = None
@@ -3348,9 +3361,14 @@ def execute_cli_agent(
             except Exception:
                 pass
 
+    last_output = time.monotonic()
+
     def reader_thread(stream, stream_name):
+        nonlocal last_output
         try:
             for line_bytes in stream:
+                if idle_timeout and line_bytes.strip():
+                    last_output = time.monotonic()
                 line_str = line_bytes.decode("utf-8", errors="replace").rstrip("\r\n")
                 if stream_name == "stdout":
                     stdout_lines.append(line_str + "\n")
@@ -3404,7 +3422,10 @@ def execute_cli_agent(
             t_out.start()
             t_err.start()
             try:
-                proc.wait(timeout=timeout)
+                if idle_timeout and timeout is None:
+                    _wait_for_cli_output(proc, idle_timeout, lambda: last_output)
+                else:
+                    proc.wait(timeout=timeout)
                 timed_out = False
             except subprocess.TimeoutExpired:
                 timed_out = True
@@ -3413,6 +3434,8 @@ def execute_cli_agent(
             t_out.join(timeout=1)
             t_err.join(timeout=1)
             emit_codex_stderr_once("".join(stderr_lines))
+            if idle_timeout and timeout is None:
+                raise CliExecutionTimeout(f"{agent_name} 连续 {idle_timeout} 秒无输出，已停止本次调用。")
             raise CliExecutionTimeout(f"{agent_name} 执行超时 ({timeout}s)")
 
         t_out.join(timeout=2)

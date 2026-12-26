@@ -4,6 +4,7 @@ import {readFileSync} from 'node:fs'
 
 import {
   createConflictAgent,
+  conflictBatchStatusLabel,
   conflictCandidateUrl,
   conflictInstructionPulls,
   conflictPathHint,
@@ -126,10 +127,164 @@ test('批次创建默认逐条验收，自动合并仅对本次生效', async t 
     assert.equal(sent.at(-1).repo, 'D:/项目 A')
     assert.deepEqual(sent.at(-1).pr_numbers, [4])
     assert.equal(sent.at(-1).watch_new_prs, false)
-    assert.equal(sent.at(-1).parallel_prepare, false)
+    assert.equal(sent.at(-1).parallel_prepare, true)
+    assert.doesNotMatch(page.text(), /并行准备 PR 工作树/)
   }
   await page.draw()
   assert.equal(page.input('manual').checked, true)
+})
+
+test('当前批次可追加未开启持续发现的开放 PR 并保留原批次', async t => {
+  const calls = []
+  const batch = {
+    id: 'batch/one', status: 'processing', current_session_id: 'one',
+    merge_mode: 'manual',
+  }
+  const page = batchPage((path, options) => {
+    if (path.startsWith('/conflict-agents/pulls?')) return {pulls: [{
+      number: 8, title: '待追加', state: 'open', base: {ref: 'main'},
+      head: {sha: 'head-8', ref: 'feature-8'},
+    }]}
+    if (path === '/conflict-agents/batches/batch%2Fone/pulls') {
+      calls.push([path, JSON.parse(options.body)])
+      return {
+        batch, session_id: 'one', added: ['two'],
+        sessions: [
+          {id: 'one', pr_number: 7, batch},
+          {id: 'two', pr_number: 8, batch},
+        ],
+      }
+    }
+    const id = path.split('/').at(-1)
+    return {
+      session: {
+        id, pr_number: id === 'one' ? 7 : 8, status: 'ready', batch,
+      },
+      batch_summary: [
+        {pr_number: 7, status: 'ready'},
+        {pr_number: 8, status: 'ready'},
+      ],
+    }
+  }, 'one', 'D:/项目 A', [{id: 'one', pr_number: 7, status: 'ready', batch}])
+  t.after(page.close)
+  await page.draw()
+  await page.button('远端 PR').onClick()
+  await page.draw()
+  await page.button('同步远端开放 PR').onClick()
+  await page.draw()
+  page.input('checkbox').onChange({target: {checked: true}})
+  await page.draw()
+  const pending = page.button('加入当前批次（1）').onClick()
+  await pending
+  await page.draw()
+  assert.deepEqual(calls, [[
+    '/conflict-agents/batches/batch%2Fone/pulls',
+    {pr_numbers: [8], expected_heads: {8: 'head-8'}},
+  ]])
+  assert.match(page.text(), /已将 1 条 PR 加入当前批次/)
+})
+
+test('统一复选框悬浮时不改变选中态外观', () => {
+  const css = readFileSync(new URL('./dist/controls.css', import.meta.url), 'utf8')
+  assert.doesNotMatch(css, /input\[type="checkbox"\][^{]*:hover/)
+})
+
+test('自动批次状态文案区分检查条件、合并和失败，人工验收保持原样', () => {
+  const auto = {status: 'waiting_acceptance', merge_mode: 'auto'}
+  const manual = {status: 'waiting_acceptance', merge_mode: 'manual'}
+  const checking = {status: 'awaiting_acceptance', batch: auto}
+  assert.equal(conflictBatchStatusLabel('waiting_acceptance', auto, checking), '检查自动合并条件')
+  assert.equal(conflictBatchStatusLabel(
+    'awaiting_acceptance', auto, {...checking, lock: {phase: '验收合并'}},
+  ), '正在自动合并 PR')
+  assert.equal(conflictBatchStatusLabel('failed', {...auto, status: 'failed'}, checking), '自动合并未完成')
+  assert.equal(conflictBatchStatusLabel('awaiting_acceptance', manual, {
+    ...checking, batch: manual,
+  }), '待人工验收')
+  assert.equal(conflictBatchStatusLabel(
+    'awaiting_acceptance', manual, {...checking, batch: manual, lock: {phase: '验收合并'}}, true,
+  ), '待人工验收')
+  assert.equal(conflictStageLabel({...checking, lock: {phase: '验收合并'}}), '正在自动合并 PR')
+  assert.equal(conflictStageLabel({
+    status: 'failed', batch: {...auto, status: 'failed'},
+  }), '自动合并未完成')
+})
+
+test('同仓库后续 PR 显示等待中的占用 PR，不显示处理中', () => {
+  const batch = {status: 'queued', merge_mode: 'auto'}
+  const waiting = {
+    status: 'queued', batch,
+    waiting_reason: '等待 PR #7 合并',
+    waiting_for: {pr_number: 7, reason: '等待 PR #7 合并'},
+  }
+  assert.equal(
+    conflictBatchStatusLabel('queued', batch, waiting),
+    '等待中 · 等待 PR #7 合并',
+  )
+  assert.equal(
+    conflictStageLabel(waiting),
+    '等待中 · 等待 PR #7 合并',
+  )
+  assert.doesNotMatch(conflictBatchStatusLabel('queued', batch, waiting), /处理中/)
+  const failed = {...waiting, status: 'failed', batch: {...batch, status: 'failed'}}
+  assert.equal(
+    conflictBatchStatusLabel('failed', failed.batch, failed),
+    '自动合并未完成',
+  )
+  assert.equal(conflictStageLabel(failed), '自动合并未完成')
+})
+
+test('自动合并失败在顶部、详情和摘要中同时显示原因', async t => {
+  const batch = {
+    id: 'auto-batch', status: 'failed', current_session_id: 'one',
+    merge_mode: 'auto', last_error: '远端检查尚未通过',
+  }
+  const session = {
+    id: 'one', pr_number: 8, status: 'failed', batch,
+    last_error: '远端检查尚未通过',
+  }
+  const page = batchPage(() => ({
+    session,
+    batch_summary: [{
+      pr_number: 8, status: 'failed', last_error: '远端检查尚未通过',
+    }],
+  }), 'one', 'D:/项目 A', [{...session, batch}])
+  t.after(page.close)
+  await page.draw()
+  assert.ok((page.text().match(/自动合并未完成/g) || []).length >= 3)
+  assert.match(page.text(), /远端检查尚未通过/)
+  assert.ok(page.button('重试'))
+})
+
+test('未开启自动清理时已合并 PR 仍可从工作树卡片手动清理', async t => {
+  const calls = []
+  const batch = {
+    id: 'done', status: 'completed', current_session_id: 'one',
+    merge_mode: 'manual', auto_cleanup_worktree: false,
+  }
+  const session = {
+    id: 'one', source_kind: 'github_pr', pr_number: 8,
+    status: 'merged', pr_state: 'merged',
+    worktree_path: 'D:/worktrees/pr-8', worktree_exists: true,
+    batch, base_branch: 'main',
+  }
+  const page = batchPage((path, options) => {
+    if (options) {
+      calls.push([path, options.method])
+      return {session, worktree_cleanup: {deleted: true}}
+    }
+    return {session, batch_summary: [{pr_number: 8, status: 'merged'}]}
+  }, 'one', 'D:/项目 A', [session])
+  t.after(page.close)
+  await page.draw()
+  const pending = page.button('清理 PR 工作树').onClick()
+  await page.draw()
+  const dialog = page.nodes().find(node => node.props?.open && node.props?.onConfirm)
+  assert.match(dialog.props.message, /分支和提交将保留/)
+  dialog.props.onConfirm()
+  await pending
+  await page.draw()
+  assert.deepEqual(calls, [['/conflict-agents/sessions/one/complete', 'POST']])
 })
 
 test('一句话只预览当前项目开放的 main PR，保留指定顺序并拒绝不明确的范围', () => {
@@ -178,8 +333,8 @@ test('一句话发起先确认范围，模式由控件决定，取消不会提�
 })
 
 test('运行反馈区分 CLI 静默、测试基线对照和已结束状态', () => {
-  const session = {status: 'running', live: {phase: '修复新增测试失败', updated: '2026-12-26T00:00:00Z'}}
-  assert.match(conflictProgress(session, Date.parse('2026-12-26T00:05:01Z')), /修复新增测试失败.*5 分 1 秒没有新输出/)
+  const session = {status: 'running', live: {phase: '排查并修复测试失败', updated: '2026-12-26T00:00:00Z'}}
+  assert.match(conflictProgress(session, Date.parse('2026-12-26T00:05:01Z')), /排查并修复测试失败.*5 分 1 秒没有新输出/)
   session.status = 'cancelled'
   assert.equal(conflictProgress(session), '')
   const tests = [{status: 'failed', file: 'case.py', comparison: {status: 'running', completed_cases: 3}}]
@@ -226,6 +381,40 @@ test('单条完成后继续跟踪批次，自动切换到暂停的 PR', async t 
   await page.draw()
   assert.match(page.text(), /PR #2/)
   assert.ok(page.button('恢复') && page.button('跳过'))
+})
+
+test('冷启动即查询待验收结果，冲突页面可直达当前手动验收', async t => {
+  const paths = []
+  const {useConflictSessions} = createConflictFeedback({
+    useState: value => [value, () => {}], useRef: current => ({current}),
+    useCallback: fn => fn, useEffect: fn => fn(),
+  }, {}, async path => { paths.push(path); return {sessions: []} })
+  useConflictSessions(false)
+  assert.ok(paths[0].includes('/conflict-agents/sessions'))
+  const session = {id: 'one', status: 'awaiting_acceptance', pr_number: 9, source_kind: 'github_pr',
+    last_output: '保留双方功能\n<<<FLOWPILOT_TEST_PLAN>>>{"checks":[]}<<<END_FLOWPILOT_TEST_PLAN>>>',
+    batch: {id: 'b', merge_mode: 'manual', status: 'waiting_acceptance', current_session_id: 'one'}}
+  const page = batchPage(() => ({session, triage: {
+    status: 'skipped', selection_source: 'rule_skip', summary: '仅文档改动，按规则跳过功能测试。',
+  }}), '', 'repo', [session])
+  t.after(page.close)
+  await page.draw()
+  await page.button('验收 PR #9').onClick()
+  await page.draw()
+  const text = page.text()
+  assert.match(text, /仅文档改动/)
+  assert.match(text, /保留双方功能/)
+  assert.doesNotMatch(text, /FLOWPILOT_TEST_PLAN|尚未生成|先运行处理/)
+  assert.ok(page.button('验收通过并合并 PR'))
+  assert.ok(text.indexOf('验收通过并合并 PR') < text.indexOf('冲突处理摘要'))
+  assert.ok(text.indexOf('退回修复并重跑') < text.indexOf('本 PR 工作树'))
+})
+
+test('自动等待远端检查时不显示正在合并', () => {
+  const session = {status: 'awaiting_acceptance', repo_lock_phase: '验收合并',
+    batch: {merge_mode: 'auto', status: 'processing'}, events: [{title: '等待 GitHub CI'}]}
+  assert.equal(conflictStageLabel(session), '等待 GitHub 检查')
+  assert.equal(conflictBatchStatusLabel('processing', session.batch, session), '等待 GitHub 检查')
 })
 
 test('验收启动当前候选并带上说明退回修复', async t => {
@@ -366,7 +555,7 @@ test('conflict agent UI uses PR batches and explicit acceptance before merge', (
 
 import {createConflictTestTriage} from './dist/conflict-test-triage.js'
 
-test('only an unrelated baseline failure offers a follow-up action', () => {
+test('unresolved failures offer follow-up actions without duplicating tracked cards', () => {
   const h = (tag, props, ...children) => ({tag, props, children})
   const Button = Symbol('Button')
   const Triage = createConflictTestTriage({createElement: h}, Button)
@@ -388,9 +577,9 @@ test('only an unrelated baseline failure offers a follow-up action', () => {
   }
   const nodes = walk(result)
   const actions = nodes.filter(node => node.tag === Button)
-  assert.equal(actions.length, 1)
-  actions[0].props.onClick()
-  assert.deepEqual(clicked, ['old'])
+  assert.equal(actions.length, 2)
+  actions.forEach(action => action.props.onClick())
+  assert.deepEqual(clicked, ['new', 'old'])
   assert.ok(nodes.some(node => node.children.includes('已转需求待办')))
 })
 
@@ -401,12 +590,18 @@ test('test triage shows selection reasons, live progress, timeouts and retained 
   })
   const Triage = createConflictTestTriage({createElement: h}, 'button')
   const report = {
-    status: 'testing',
-    planned: 3,
+    status: 'testing', test_concurrency_limit: 4,
+    planned: 4,
+    selection_scope: 'conflict_modules',
+    selection_summary: '依据真实依赖选择 core 与 widget 测试',
+    selection_limitations: ['未覆盖浏览器交互'],
     tests: [
       {
         file: 'frontend/a.test.mjs', status: 'running', selection_reason: '直接改动测试文件',
         timeout: 120, elapsed_seconds: 73.4, completed_cases: 8, attempt: 2, cached: false,
+        cases: [
+          {id: 'frontend/a.test.mjs::同步状态', name: '同步状态', status: 'running', reason: '直接改动'},
+        ],
         attempts: [
           {
             status: 'blocked', timed_out: true, timeout: 120, elapsed_seconds: 120,
@@ -434,27 +629,82 @@ test('test triage shows selection reasons, live progress, timeouts and retained 
           },
         ],
       },
+      {file: 'backend/test_d.py', status: 'pending', selection_reason: '等待空闲槽位'},
     ],
   }
   const result = Triage({report, disabled: false, onFollowup() {}})
-  function walk(node) {
-    if (Array.isArray(node)) return node.flatMap(walk)
-    if (!node || typeof node !== 'object') return []
-    return [node, ...walk(node.children)]
+  function textContent(node) {
+    if (typeof node === 'string') return node
+    if (Array.isArray(node)) return node.map(textContent).join(' ')
+    if (!node || typeof node !== 'object') return ''
+    return textContent(node.children)
   }
-  const text = walk(result)
-    .flatMap(node => Array.isArray(node.children) ? node.children : [node.children])
-    .filter(value => typeof value === 'string')
-    .join(' ')
+  const text = textContent(result)
   assert.equal(result.props.open, true)
   for (const value of [
-    '当前文件：frontend/a.test.mjs', '2/3 项完成', '已用 73.4 秒', '已完成 8 个用例',
+    '当前文件：frontend/a.test.mjs', '2/4 项完成', '已用 73.4 秒', '已完成 8 个用例',
+    '测试配置上限 4 · 运行 1 · 排队 1 · 尝试 5 次',
+    '选测范围：冲突模块及相关功能 · 依据真实依赖选择 core 与 widget 测试',
+    '未覆盖浏览器交互',
     '选测原因：直接改动测试文件', '第 2 次尝试', '时限 120 秒', '已复用',
+    '必跑用例清单', '同步状态', '选择原因：直接改动',
     '选测原因：后端源码名称匹配', '复用已通过结果',
     '选测原因：前端测试内容引用', '超时，需人工确认', '时限 1200 秒',
     '第 2 次尝试', '尝试记录（2）', '第一次尝试的尾部输出',
     '第二次尝试的尾部输出', '查看最后输出', '最后一次尝试的尾部输出',
+    '选测原因：等待空闲槽位',
   ]) assert.ok(text.includes(value), value)
+})
+
+test('test triage distinguishes rule skip, agent selection, selection failure and user full', () => {
+  const h = (tag, props, ...children) => ({
+    tag, props,
+    children: children.flatMap(child => Array.isArray(child) ? child : [child]),
+  })
+  const Triage = createConflictTestTriage({createElement: h}, 'button')
+  const text = report => {
+    const walk = node => {
+      if (typeof node === 'string') return node
+      if (Array.isArray(node)) return node.map(walk).join(' ')
+      if (!node || typeof node !== 'object') return ''
+      return walk(node.children)
+    }
+    return walk(Triage({report, disabled: false, onFollowup() {}}))
+  }
+  const skipped = text({
+    status: 'skipped', summary: '仅文档改动，按规则跳过功能测试。',
+    selection_source: 'rule_skip',
+    selection_skip_reason: '仅文档改动，按规则跳过功能测试。',
+  })
+  assert.ok(skipped.includes('按规则跳过功能测试'))
+  assert.ok(skipped.includes('仅文档改动，按规则跳过功能测试。'))
+  assert.ok(!skipped.includes('尚未收到 Agent 具体清单'))
+
+  const agent = text({
+    status: 'passed', planned: 1, tests: [{file: 'test_core.py', status: 'passed'}],
+    selection_source: 'agent', selection_scope: 'affected_modules',
+    selection_summary: 'core.py 改动由 test_core.py::test_value 覆盖',
+  })
+  assert.ok(agent.includes('Agent 选测 · 选测范围：受影响模块'))
+  assert.ok(agent.includes('core.py 改动由 test_core.py::test_value 覆盖'))
+
+  const failed = text({
+    status: 'failed', summary: '选测清单未通过规则校验',
+    selection_source: 'selection_failed',
+    selection_error: '选测清单未覆盖规则要求的改动或冲突路径：core.py',
+  })
+  assert.ok(failed.includes('选测失败：选测清单未覆盖规则要求的改动或冲突路径：core.py'))
+  assert.ok(!failed.includes('尚未收到 Agent 具体清单'))
+  assert.ok(failed.includes('本轮测试尚未启动'))
+  assert.ok(!failed.includes('验证进度：0/0'))
+
+  const userFull = text({
+    status: 'passed', planned: 1, tests: [{file: 'pytest', status: 'passed'}],
+    selection_source: 'user_full', selection_scope: 'full',
+    selection_summary: '用户明确要求执行全量测试，运行 pytest 与 npm test',
+  })
+  assert.ok(userFull.includes('用户要求全量 · 选测范围：全量验证'))
+  assert.ok(userFull.includes('用户明确要求执行全量测试'))
 })
 
 import {createConflictChat} from './dist/conflict-chat.js'

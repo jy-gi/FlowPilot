@@ -8,18 +8,25 @@ import check_runner
 
 
 def test_project_budgets():
-    assert checks.budgets("{}") == {"frontend": 120, "backend": 600, "suite": 1200}
+    assert checks.budgets("{}") == {
+        "frontend": 120, "backend": 600, "suite": 1200, "concurrency": 4,
+    }
     assert checks.budgets('{"backend":42}')["backend"] == 42
-    for invalid in ['[]', '{"suite":0}', '{"backend":true}', '{"typo":120}', '{']:
+    assert checks.budgets('{"concurrency":8}')["concurrency"] == 8
+    for invalid in [
+        '[]', '{"suite":0}', '{"backend":true}', '{"typo":120}', '{',
+        '{"concurrency":0}', '{"concurrency":9}', '{"concurrency":true}',
+    ]:
         with pytest.raises(ValueError):
             checks.budgets(invalid)
 
 
-def _execute(monkeypatch, run, size=1):
+def _execute(monkeypatch, run, size=1, concurrency=4):
     monkeypatch.setattr(checks.conflict_cache, "fingerprint", lambda root: None)
     monkeypatch.setattr(check_runner, "describe", lambda item: {})
     monkeypatch.setattr(check_runner, "run", run)
-    jobs = [({"file": f"test_{n}.py", "timeout": 600}, {"timeout": 600, "argv": ["python"]})
+    jobs = [({"file": f"test_{n}.py", "timeout": 600},
+             {"timeout": 600, "argv": ["python"], "index": n})
             for n in range(size)]
     events = []
     owner = threading.get_ident()
@@ -29,7 +36,7 @@ def _execute(monkeypatch, run, size=1):
         events.append((title, jobs[0][0].get("completed_cases")))
 
     checks.execute(".", "tree", jobs, event=event, on_process=None,
-                   cancelled=lambda: False, automatic=True)
+                   cancelled=lambda: False, automatic=True, concurrency=concurrency)
     return [e for e, _ in jobs], events
 
 
@@ -56,6 +63,87 @@ def test_only_timeouts_retry(monkeypatch, outcomes):
         assert entry["status"] == outcomes[-1]
 
 
+def test_timeout_retry_deselects_pytest_cases_that_already_passed(monkeypatch):
+    calls = []
+    outcomes = iter([
+        {
+            "status": "blocked", "reason": "timeout", "timed_out": True,
+            "completed_cases": 3, "passed_cases": [
+                "backend/tests/test_group.py::test_one",
+                "backend/tests/test_group.py::test_two[param]",
+            ],
+        },
+        {
+            "status": "passed", "reason": "通过", "timed_out": False,
+            "completed_cases": 1,
+        },
+    ])
+    monkeypatch.setattr(checks.conflict_cache, "fingerprint", lambda root: None)
+    monkeypatch.setattr(check_runner, "describe", lambda item: {})
+
+    def run(root, tree, item, description, **kwargs):
+        calls.append(item["argv"])
+        kwargs["progress"](1, "progress")
+        return next(outcomes)
+
+    monkeypatch.setattr(check_runner, "run", run)
+    entry = {"file": "backend/tests/test_group.py", "timeout": 600}
+    item = {
+        "kind": "test", "timeout": 600,
+        "argv": ["python", "-m", "pytest", "-v", "./backend/tests/test_group.py"],
+    }
+    checks.execute(".", "tree", [(entry, item)], event=lambda *_: None,
+                   on_process=None, cancelled=lambda: False, automatic=True)
+
+    assert len(calls) == 2
+    assert "--deselect=backend/tests/test_group.py::test_one" not in calls[0]
+    assert "--deselect=backend/tests/test_group.py::test_one" in calls[1]
+    assert "--deselect=backend/tests/test_group.py::test_two[param]" in calls[1]
+    assert entry["status"] == "passed"
+    assert entry["completed_cases"] == 3
+    assert "续跑复用前次 2 个" in entry["reason"]
+    assert len(entry["attempts"]) == 2
+
+
+def test_timeout_retry_skips_node_cases_that_already_passed(monkeypatch):
+    calls = []
+    outcomes = iter([
+        {
+            "status": "blocked", "reason": "timeout", "timed_out": True,
+            "completed_cases": 2, "passed_cases": ["用例 A", "参数[1]"],
+        },
+        {
+            "status": "passed", "reason": "通过", "timed_out": False,
+            "completed_cases": 1,
+        },
+    ])
+    monkeypatch.setattr(checks.conflict_cache, "fingerprint", lambda root: None)
+    monkeypatch.setattr(check_runner, "describe", lambda item: {})
+
+    def run(root, tree, item, description, **kwargs):
+        calls.append(item["argv"])
+        return next(outcomes)
+
+    monkeypatch.setattr(check_runner, "run", run)
+    entry = {"file": "frontend/sample.test.mjs", "timeout": 120}
+    item = {
+        "kind": "test", "timeout": 120,
+        "argv": [
+            "node", "--test", "--test-reporter=tap",
+            "./frontend/sample.test.mjs",
+        ],
+    }
+    checks.execute(".", "tree", [(entry, item)], event=lambda *_: None,
+                   on_process=None, cancelled=lambda: False, automatic=True)
+
+    assert len(calls) == 2
+    assert not any(arg.startswith("--test-skip-pattern") for arg in calls[0])
+    skip = next(arg for arg in calls[1] if arg.startswith("--test-skip-pattern"))
+    assert skip == "--test-skip-pattern=^(?:用例\\ A|参数\\[1\\])$"
+    assert entry["status"] == "passed"
+    assert entry["completed_cases"] == 3
+
+
 def test_limits_concurrency_without_skipping_automatic_checks(monkeypatch):
     lock = threading.Lock()
     calls = []
@@ -75,8 +163,63 @@ def test_limits_concurrency_without_skipping_automatic_checks(monkeypatch):
 
     entries, _ = _execute(monkeypatch, run, 5)
     assert len(calls) == 5
-    assert peak == 2
+    assert peak == 4
     assert [entry["status"] for entry in entries] == ["failed"] * 5
+
+
+def test_configurable_concurrency_fills_slots_in_fifo_order(monkeypatch):
+    releases = [threading.Event() for _ in range(5)]
+    starts = []
+    observed = threading.Condition()
+    result = {}
+
+    def run(root, tree, item, description, **kwargs):
+        with observed:
+            starts.append(item["index"])
+            observed.notify_all()
+        releases[item["index"]].wait(timeout=5)
+        return dict(status="passed", reason="通过")
+
+    def worker():
+        try:
+            result["entries"], _ = _execute(monkeypatch, run, 5, concurrency=2)
+        except BaseException as exc:
+            result["error"] = exc
+
+    thread = threading.Thread(target=worker)
+    thread.start()
+    try:
+        with observed:
+            assert observed.wait_for(lambda: len(starts) >= 2, timeout=2)
+            assert starts[:2] == [0, 1]
+        releases[1].set()
+        with observed:
+            assert observed.wait_for(lambda: len(starts) >= 3, timeout=2)
+            assert starts[:3] == [0, 1, 2]
+    finally:
+        for release in releases:
+            release.set()
+        thread.join(timeout=5)
+    assert not thread.is_alive()
+    assert "error" not in result
+    assert [entry["status"] for entry in result["entries"]] == ["passed"] * 5
+
+
+def test_required_long_timeout_without_any_progress_does_not_repeat(monkeypatch):
+    calls = []
+    def run(root, tree, item, description, **kw):
+        calls.append(item["timeout"])
+        return dict(status="blocked", timed_out=True, reason="超时",
+                    output="", completed_cases=0, elapsed_seconds=item["timeout"])
+    monkeypatch.setattr(checks.conflict_cache, "fingerprint", lambda root: None)
+    monkeypatch.setattr(check_runner, "run", run)
+    item = {"argv": ["python", "-m", "pytest", "test.py::test_slow"], "kind": "test",
+            "timeout": 600, "required_cases": 1}
+    entry = {"file": "test.py", "timeout": 600}
+    checks.execute(".", "tree", [(entry, item)], event=lambda *_: None,
+                   on_process=None, cancelled=lambda: False, automatic=True)
+    assert calls == [600] and entry["status"] == "blocked"
+    assert "等待对照基线" in entry["reason"]
 
 
 def test_real_timeout_saves_partial_output(monkeypatch):
@@ -89,6 +232,7 @@ def test_real_timeout_saves_partial_output(monkeypatch):
     assert result["timed_out"] and result["status"] == "blocked"
     assert result["elapsed_seconds"] >= 2
     assert samples[-1] == result["completed_cases"] == 1
+    assert result["passed_cases"] == ["test.py::test_ok"]
     assert "PASSED" in result["output"] and "hidden" not in result["output"]
 
 
@@ -190,8 +334,34 @@ def test_auto_report_persists_manual_timeout_and_project_limit(tmp_path, monkeyp
     monkeypatch.setattr(triage.git_tree, "_operation_blocker", lambda path: "")
     monkeypatch.setattr(triage.git_tree, "_is_ancestor", lambda *args: True)
     monkeypatch.setattr(triage.git_tree, "_run", lambda *args, **kw: SimpleNamespace(returncode=0))
-    monkeypatch.setattr(triage, "plan", lambda *args: (
-        {name}, {checks.CONFIG}, {name}, {name}, {name}, {}, {name: "直接改动"}))
+    monkeypatch.setattr(triage.selection, "build_plan", lambda *args, **kw: {
+        "changed": {name},
+        "original": {checks.CONFIG},
+        "candidate": {name},
+        "required": {name},
+        "selected": {name},
+        "suites": {},
+        "reasons": {name: "直接改动"},
+        "files": [{
+            "file": name,
+            "kind": "node",
+            "required": True,
+            "selection_reason": "直接改动",
+            "cases": [{
+                "id": name, "name": "整文件", "selector": "",
+                "whole_file": True, "required": True,
+                "reason": "直接改动", "status": "pending",
+            }],
+        }],
+        "required_cases": [name],
+        "commands": [],
+        "scope": "affected_modules",
+        "summary": "直接改动",
+        "limitations": [],
+        "coverage": [],
+        "preserved": [],
+        "skip": False,
+    })
 
     def git(path, *args):
         return {("rev-parse", "HEAD"): "head", ("write-tree",): "tree",

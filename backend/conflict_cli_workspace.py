@@ -45,6 +45,26 @@ def isolated(db, lease, session, report):
         yield clone, lambda: _apply(db, lease, path, clone, report, before)
 
 
+@contextmanager
+def isolated_readonly(session):
+    path = Path(session["worktree_path"])
+    with TemporaryDirectory(prefix="fp-selection-") as directory:
+        clone = Path(directory).resolve()
+        _git(path, "clone", "--shared", "--no-tags", "--single-branch", "-b", session["branch"],
+             "--", str(path), str(clone))
+        _git(clone, "remote", "remove", "origin")
+        index = path / _git(path, "rev-parse", "--git-path", "index").strip()
+        shutil.copyfile(index, clone / ".git" / "index")
+        for name in _changed(path) | _paths(path, "diff", "--name-only", "--diff-filter=U", "-z"):
+            src, target = path / name, clone / name
+            if target.is_file() or target.is_symlink():
+                target.unlink()
+            if src.is_file() or src.is_symlink():
+                target.parent.mkdir(parents=True, exist_ok=True)
+                shutil.copy2(src, target, follow_symlinks=False)
+        yield clone
+
+
 def _apply(db, lease, path, clone, report, before):
     if _git(clone, "rev-parse", "HEAD").strip() != report["head"]:
         raise RuntimeError("Agent 改变了 HEAD，拒绝写回。")

@@ -33,6 +33,7 @@ def batch(tmp_path_factory, monkeypatch):
     monkeypatch.setattr(ca.github_pr, "merge_pull", merge)
     result = client.post(API + "/batches", json={
         "repo": str(root), "pr_numbers": [7, 8], "merge_mode": "auto",
+        "parallel_prepare": True,
     })
     assert result.status_code == 202, result.text
     data = result.json()
@@ -55,7 +56,7 @@ def batch(tmp_path_factory, monkeypatch):
 
 def passed(session, report, **kw):
     tree = ca.triage._git(session["worktree_path"], "write-tree").strip()
-    report.update(status="passed", tree=tree, summary="通过", tests=[
+    report.update(status="passed", tree=tree, planned=1, summary="通过", tests=[
         {"file": "test.py", "status": "passed", "failures": []},
     ])
     kw["event"]("验证完成", report["summary"])
@@ -72,6 +73,79 @@ def test_invalid_results_never_auto_merge(test):
     report = {"status": "passed", "tree": "abc",
               "tests": [{"status": "passed"}, dict(test, file="unverified.py")]}
     with pytest.raises(RuntimeError, match="unverified"):
+        ca._require_auto_tests(report)
+
+
+def test_only_rule_skip_without_frozen_items_can_pass_batch_gate():
+    report = {"tree": "t", "head": "h", "status": "skipped", "conflicts": []}
+    with pytest.raises(RuntimeError):
+        ca._require_auto_tests(report)
+    report["selection_source"] = "rule_skip"
+    ca._require_auto_tests(report)
+    with pytest.raises(RuntimeError):
+        ca._require_auto_tests(dict(report, required_case_ids=["test.py::test_kept"]))
+
+
+def test_pending_ci_rechecks_head_and_guard_without_waiting_for_approval(monkeypatch):
+    seen = []
+    session = {"id": "s", "repo_root": "."}
+    pull = {"state": "open", "head": {"sha": "sha"}, "mergeable_state": "blocked"}
+    pending = {"pull": pull, "checks": {"state": "pending", "runs": [{"state": "pending"}]}}
+    ready = {"pull": dict(pull, mergeable_state="clean")}
+    monkeypatch.setattr(ca.time, "sleep", lambda *_: None)
+    monkeypatch.setattr(ca, "_check_batch_active", lambda *args, **kw: None)
+    monkeypatch.setattr(ca, "_add_event", lambda *args: seen.append(args[3]))
+    monkeypatch.setattr(ca.github_pr, "get_pull_checks", lambda *a, **kw: {"pull": pull})
+    monkeypatch.setattr(ca.github_pr, "get_pull", lambda *a, **kw: ready)
+    def wait(data):
+        return ca._wait_pending_checks(None, session, 7, "sha", data, lambda: seen.append("guard"))
+    assert wait({"pull": pull}) == {"pull": pull}
+    assert not seen
+    assert wait(pending) is ready
+    assert seen == ["等待 GitHub CI", "guard"]
+    monkeypatch.setattr(ca.github_pr, "get_pull_checks", lambda *a, **kw: {"pull": dict(pull, head={"sha": "new"})})
+    with pytest.raises(ca._VersionChanged):
+        wait(pending)
+
+
+def test_every_required_case_must_finish_before_auto_merge():
+    report = {
+        "status": "passed",
+        "tree": "abc",
+        "planned_cases": 2,
+        "tests": [{
+            "file": "test_sample.py",
+            "status": "passed",
+            "cases": [
+                {"id": "test_sample.py::one", "name": "one",
+                 "status": "passed", "required": True},
+                {"id": "test_sample.py::two", "name": "two",
+                 "status": "pending", "required": True},
+            ],
+        }],
+    }
+    with pytest.raises(RuntimeError, match="尚未完成必跑验证"):
+        ca._require_auto_tests(report)
+
+
+def test_required_case_cannot_disappear_from_verification_result():
+    report = {
+        "status": "passed",
+        "tree": "abc",
+        "planned_cases": 2,
+        "required_case_ids": [
+            "test_sample.py::one", "test_sample.py::two",
+        ],
+        "tests": [{
+            "file": "test_sample.py",
+            "status": "passed",
+            "cases": [{
+                "id": "test_sample.py::one", "name": "one",
+                "status": "passed", "required": True,
+            }],
+        }],
+    }
+    with pytest.raises(RuntimeError, match="删除或改名"):
         ca._require_auto_tests(report)
 
 
@@ -147,6 +221,19 @@ def test_auto_advance_then_skip_missing_tests(batch, monkeypatch):
         patch.setattr(ca.triage, "verify", passed)
         batch.jobs.pop()()
     assert batch.merged == [7], batch.detail()
+
+    def missing_tests(session, report, **kw):
+        report.update(
+            status="manual",
+            summary="无关联自动化测试，需人工确认",
+            tests=[{
+                "file": "test_missing.py", "status": "skipped",
+                "reason": "无关联测试",
+            }],
+        )
+        raise RuntimeError(report["summary"])
+
+    monkeypatch.setattr(ca.triage, "verify", missing_tests)
     batch.jobs.pop()()
     assert batch.detail()["session"]["batch"]["status"] == "failed"
     assert batch.action("skip") == "completed"
@@ -169,7 +256,30 @@ def test_pause_resume_retry_and_terminate(batch, monkeypatch):
     assert not batch.jobs and not batch.merged
 
 
-def test_auto_failure_stops_after_two_repairs(batch, monkeypatch):
+def test_test_failures_and_blockers_are_repairable_but_environment_stops_are_not():
+    assert ca._repairable({
+        "status": "failed",
+        "tests": [{"file": "case.py", "status": "failed", "failures": []}],
+    })
+    assert ca._repairable({
+        "status": "manual",
+        "tests": [{
+            "file": "case.py", "status": "blocked", "timed_out": True,
+            "reason": "重试后仍超时",
+        }],
+    })
+    assert not ca._repairable({
+        "status": "blocked",
+        "tests": [],
+        "summary": "项目测试配置无效",
+    })
+    assert not ca._repairable({
+        "status": "manual",
+        "tests": [{"file": "case.py", "status": "skipped", "reason": "无关联测试"}],
+    })
+
+
+def test_unchanged_repair_does_not_blindly_retry_and_records_followup(batch, monkeypatch):
     calls = []
 
     def fail(session, report, **kw):
@@ -194,10 +304,11 @@ def test_auto_failure_stops_after_two_repairs(batch, monkeypatch):
     monkeypatch.setattr(ca, "run_cli_harness", repair)
     monkeypatch.setattr(ca, "_build_env_overrides", lambda *a: {})
     batch.jobs.pop()()
-    assert len(calls) == 2, batch.detail()
+    assert len(calls) == 1, batch.detail()
     assert all(call["timeout"] is None for call in calls)
-    assert any("第 1/2 次修复" in msg["content"] and "test_x" in msg["content"]
-               for msg in batch.detail()["messages"])
+    messages = [msg["content"] for msg in batch.detail()["messages"]]
+    assert any("第 1/2 次修复" in content and "test_x" in content
+               for content in messages), messages
     assert all(call["resume_session_id"] == "" for call in calls)
     assert all(
         "test_x" in call["prompt"] and "禁止暂存" in call["prompt"]
@@ -207,6 +318,53 @@ def test_auto_failure_stops_after_two_repairs(batch, monkeypatch):
     assert batch.detail()["session"]["external_session_id"] == ""
     assert batch.detail()["session"]["last_error"] == "新增失败"
     assert not batch.merged and not batch.jobs
+    with batch.client.app.state.connect() as conn:
+        cards = conn.execute(
+            "SELECT title FROM requirement WHERE title LIKE '修复测试失败%'",
+        ).fetchall()
+    assert len(cards) == 1 and "test_x" in cards[0][0]
+
+
+def test_baseline_failure_is_reviewed_then_carded_without_blocking_merge(batch, monkeypatch):
+    repairs = []
+    verifications = []
+
+    def fail(session, report, **kw):
+        verifications.append(kw)
+        tree = ca.triage._git(session["worktree_path"], "write-tree").strip()
+        head = ca.triage._git(session["worktree_path"], "rev-parse", "HEAD").strip()
+        workspace = ca._lock_workspace(session)
+        base = ca.conflict_repo_lock.current(workspace, "refs/heads/main")
+        report.update(
+            status="failed", tree=tree, base=base, head=head, summary="",
+            tests=[{
+                "file": "case.py", "status": "failed", "baseline": "failed",
+                "timed_out": False,
+                "failures": [{
+                    "id": "known-failure", "kind": "related",
+                    "case": "test_existing", "detail": "baseline failure",
+                }],
+            }],
+        )
+        raise RuntimeError("既有失败")
+
+    def repair(**kw):
+        repairs.append(kw)
+        assert "test_existing" in kw["prompt"]
+        return SimpleNamespace(ok=True, status="completed", text="无法安全修复", error="")
+
+    monkeypatch.setattr(ca.triage, "verify", fail)
+    monkeypatch.setattr(ca, "run_cli_harness", repair)
+    monkeypatch.setattr(ca, "_build_env_overrides", lambda *a: {})
+    batch.jobs.pop()()
+    assert len(repairs) == 1
+    assert len(verifications) == 1
+    assert batch.merged == [7]
+    detail = batch.detail()
+    assert detail["session"]["batch"]["last_error"] == ""
+    assert any("加入需求看板" in msg["content"] for msg in detail["messages"])
+    test, = detail["triage"]["tests"]
+    assert test["status"] == "deferred" and test["failures"][0]["requirement_id"]
 
 
 def test_main_change_requeues_fresh_verification(batch, monkeypatch):

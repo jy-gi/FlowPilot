@@ -32,6 +32,11 @@ class _TailCapture:
         self.pipe = pipe
         self.data = bytearray()
         self.completed = 0
+        self.skipped = 0
+        self.pytest_passed_cases = []
+        self.node_passed_cases = []
+        self.node_names = set()
+        self.node_duplicate = False
         self.partial = b""
         self.thread = threading.Thread(target=self._read, daemon=True)
 
@@ -43,9 +48,32 @@ class _TailCapture:
             lines = (self.partial + chunk).split(b"\n")
             self.partial = lines.pop()[-4096:]
             for line in lines:
-                if (line.startswith((b"ok ", b"not ok ", "✔ ".encode(), "✖ ".encode()))
-                        or (b"::" in line and re.search(rb" (PASSED|FAILED|ERROR|SKIPPED|XFAIL|XPASS)\b", line))):
+                node_skipped = bool(re.match(
+                    rb"^ok \d+ - .+ # (?:SKIP|TODO)\b", line.rstrip(b"\r"),
+                ))
+                if (node_skipped or re.search(rb"::.+?\s+(?:SKIPPED|XFAIL)\b", line)
+                        or re.search(rb"^\s*ok \d+ - .+ # (?:SKIP|TODO)\b", line)):
+                    self.skipped += 1
+                if (not node_skipped
+                        and (line.startswith((b"ok ", b"not ok ", "✔ ".encode(), "✖ ".encode()))
+                             or (b"::" in line and re.search(
+                                 rb" (PASSED|FAILED|ERROR|SKIPPED|XFAIL|XPASS)\b", line,
+                             )))):
                     self.completed += 1
+                if b"::" in line:
+                    passed = re.match(rb"^\s*(.+?::.+?)\s+PASSED\b", line.rstrip(b"\r"))
+                    if passed:
+                        case = passed.group(1).decode("utf-8", "replace")
+                        if case not in self.pytest_passed_cases:
+                            self.pytest_passed_cases.append(case)
+                passed_node = re.match(rb"^ok \d+ - (.+?)\s*$", line.rstrip(b"\r"))
+                if passed_node and b" # " not in passed_node.group(1):
+                    name = passed_node.group(1).decode("utf-8", "replace")
+                    if name in self.node_names:
+                        self.node_duplicate = True
+                    else:
+                        self.node_names.add(name)
+                        self.node_passed_cases.append(name)
             self.data.extend(chunk)
             if len(self.data) > _OUTPUT_LIMIT:
                 del self.data[:-_OUTPUT_LIMIT]
@@ -199,6 +227,18 @@ def _test_counts(argv, output):
     return None
 
 
+def _is_pytest(argv):
+    executable = Path(argv[0]).stem.lower() if argv else ""
+    return executable in {"pytest", "py.test"} or (
+        executable.startswith("python") and argv[1:3] == ["-m", "pytest"]
+    )
+
+
+def _is_node_test(argv):
+    executable = Path(argv[0]).name.lower() if argv else ""
+    return executable.startswith("node") and "--test" in argv
+
+
 def _failure_ids(argv, output):
     if "pytest" in " ".join(argv):
         found = re.findall(r"(?m)^(?:FAILED|ERROR)\s+(.+?)(?:\s+-\s+.*)?\s*$", output)
@@ -218,11 +258,13 @@ def run(root: str, commit: str, item: dict, description: dict, *, on_process=Non
     timed_out = False
     interrupted = False
     completed = 0
+    skipped = 0
     started, ended = _now(), ""
     cwd = ""
     output = ""
     exit_code = None
     failures = []
+    passed_cases = []
     status, reason = "blocked", "检查未能安全启动。"
     no_tests = False
     temp = None
@@ -290,6 +332,11 @@ def run(root: str, commit: str, item: dict, description: dict, *, on_process=Non
                                 progress(capture.completed, _redact(bytes(capture.data).decode("utf-8", "replace")))
                 raw = capture.finish()
                 completed = capture.completed
+                skipped = capture.skipped
+                if _is_node_test(argv) and not capture.node_duplicate:
+                    passed_cases = list(capture.node_passed_cases)
+                elif _is_pytest(argv) or (timed_out and not _is_node_test(argv)):
+                    passed_cases = list(capture.pytest_passed_cases)
                 output = _redact(raw.decode("utf-8", "replace"))
                 if item.get("kind") == "test":
                     completed = max(completed, _test_counts(argv, output) or 0)
@@ -339,4 +386,5 @@ def run(root: str, commit: str, item: dict, description: dict, *, on_process=Non
             "timed_out": timed_out, "completed_cases": completed,
             "elapsed_seconds": round(time.monotonic() - start_time, 2),
             "exit_code": exit_code, "started": started, "ended": ended,
-            "cwd": cwd, "failures": failures, "no_tests": no_tests}
+            "cwd": cwd, "failures": failures, "no_tests": no_tests,
+            "passed_cases": passed_cases, "skipped_cases": skipped}

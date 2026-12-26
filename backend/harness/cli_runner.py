@@ -391,6 +391,7 @@ def run_cli_harness(
             env_overrides=env_overrides,
             resume_session_id=resume_session_id,
             include_codex_stderr=include_codex_stderr,
+            **({"idle_timeout": 600} if actor == "conflict_agent" and mode == "code" and timeout is None else {}),
             **codex_options,
         )
     except Exception as e:

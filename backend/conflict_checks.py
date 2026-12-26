@@ -2,7 +2,9 @@
 from concurrent.futures import ThreadPoolExecutor, wait, FIRST_COMPLETED
 from contextvars import copy_context
 import json
+from pathlib import Path
 from queue import SimpleQueue
+import re
 import time
 
 import check_runner
@@ -10,14 +12,19 @@ import conflict_cache
 
 
 CONFIG = ".flowpilot/conflict-tests.json"
-DEFAULTS = {"frontend": 120, "backend": 600, "suite": 1200}
+DEFAULTS = {"frontend": 120, "backend": 600, "suite": 1200, "concurrency": 4}
 
 
 def budgets(content):
     overrides = json.loads(content)
     if (not isinstance(overrides, dict) or overrides.keys() - DEFAULTS.keys()
-            or any(type(v) is not int or not 1 <= v <= 86400 for v in overrides.values())):
-        raise ValueError(f"{CONFIG} 仅接受 frontend、backend、suite 的整数秒数（1–86400）。")
+            or any(type(v) is not int for v in overrides.values())
+            or any(not 1 <= v <= (8 if key == "concurrency" else 86400)
+                   for key, v in overrides.items())):
+        raise ValueError(
+            f"{CONFIG} 仅接受 frontend、backend、suite 的整数秒数（1–86400），"
+            "以及 concurrency 整数（1–8）。"
+        )
     return DEFAULTS | overrides
 
 
@@ -29,9 +36,43 @@ def _snapshot(result, timeout):
             "output": result.get("output", "")[-4000:]}
 
 
-def execute(root, tree, jobs, *, event, on_process, cancelled, automatic):
+def _pytest_command(item):
+    argv = item.get("argv") or []
+    if not argv:
+        return False
+    program = Path(str(argv[0])).stem.lower()
+    return program in {"pytest", "py.test"} or (
+        program.startswith("python") and argv[1:3] == ["-m", "pytest"]
+    )
+
+
+def _node_test_command(item):
+    argv = item.get("argv") or []
+    return bool(
+        argv and Path(str(argv[0])).name.lower().startswith("node")
+        and "--test" in argv
+    )
+
+
+def _resume_item(item, passed_cases):
+    if not passed_cases:
+        return item, 0
+    argv = list(item["argv"])
+    if _pytest_command(item):
+        argv.extend(f"--deselect={case}" for case in passed_cases)
+    elif _node_test_command(item):
+        pattern = "^(?:" + "|".join(re.escape(case) for case in passed_cases) + ")$"
+        argv.insert(-1, f"--test-skip-pattern={pattern}")
+    else:
+        return item, 0
+    return dict(item, argv=argv), len(passed_cases)
+
+
+def execute(root, tree, jobs, *, event, on_process, cancelled, automatic, concurrency=4):
     if not jobs:
         return {}
+    if type(concurrency) is not int or not 1 <= concurrency <= 8:
+        raise ValueError("测试并发上限必须是 1–8 的整数。")
     fingerprint = conflict_cache.fingerprint(root)
     updates = SimpleQueue()
     successes = []
@@ -46,26 +87,48 @@ def execute(root, tree, jobs, *, event, on_process, cancelled, automatic):
         if result:
             return result, key, True
         attempts = []
+        passed_cases = []
         for attempt in (1, 2):
             if cancelled():
                 raise RuntimeError("用户已取消执行。")
             timeout = item["timeout"] * attempt
+            attempt_item, preserved = _resume_item(item, passed_cases)
             start = time.monotonic()
-            publish("运行测试" if attempt == 1 else "超时，放宽预算重试",
+            publish("运行测试" if attempt == 1 else "超时，放宽预算续跑未完成用例",
                     attempt=attempt, attempts=list(attempts), timeout=timeout,
                     elapsed_seconds=0, completed_cases=0, output="", status="running")
 
             def progress(count, output):
                 publish(elapsed_seconds=round(time.monotonic() - start, 1),
-                        completed_cases=count, output=output[-4000:])
+                        completed_cases=preserved + count, output=output[-4000:])
 
-            result = check_runner.run(root, tree, dict(item, timeout=timeout), description,
+            result = check_runner.run(root, tree, dict(attempt_item, timeout=timeout), description,
                                       on_process=on_process, progress=progress, cancelled=cancelled)
+            result = dict(result)
+            result["completed_cases"] = preserved + int(result.get("completed_cases") or 0)
+            if preserved:
+                result["passed_cases"] = list(dict.fromkeys([
+                    *passed_cases, *(result.get("passed_cases") or []),
+                ]))
+            if preserved and result.get("status") == "passed":
+                result["reason"] = (
+                    f"测试通过 {result['completed_cases']} 个用例"
+                    f"（续跑复用前次 {preserved} 个）。"
+                )
             attempts.append(_snapshot(result, timeout))
             if result["status"] == "passed":
                 attempts[-1].pop("output", None)
-            if not result.get("timed_out"):
+            if (item.get("required_cases") and result.get("timed_out")
+                    and not result.get("passed_cases") and not result.get("completed_cases")
+                    and timeout >= 120):
                 break
+            if (not result.get("timed_out") or result.get("skipped_cases")
+                    or (item.get("required_cases") and not _pytest_command(item)
+                        and not _node_test_command(item))):
+                break
+            passed_cases = list(dict.fromkeys([
+                *passed_cases, *(result.get("passed_cases") or []),
+            ]))
         publish(attempts=attempts)
         return result, key, False
 
@@ -80,11 +143,11 @@ def execute(root, tree, jobs, *, event, on_process, cancelled, automatic):
     pending = {}
     results = {}
     cursor = 0
-    with ThreadPoolExecutor(max_workers=2, thread_name_prefix="conflict-test") as pool:
+    with ThreadPoolExecutor(max_workers=concurrency, thread_name_prefix="conflict-test") as pool:
         while pending or cursor < len(jobs):
             if cancelled():
                 raise RuntimeError("用户已取消执行。")
-            while cursor < len(jobs) and len(pending) < 2:
+            while cursor < len(jobs) and len(pending) < concurrency:
                 entry, item = jobs[cursor]
                 future = pool.submit(copy_context().run, run, cursor, item)
                 pending[future] = cursor
@@ -98,9 +161,12 @@ def execute(root, tree, jobs, *, event, on_process, cancelled, automatic):
                 results[entry["file"]] = result
                 entry.update(_snapshot(result, entry.get("timeout", item["timeout"])), cached=cached)
                 if entry["timed_out"]:
-                    entry.update(status="blocked", reason="放宽预算后仍超时，需人工确认。")
-                elif result.get("no_tests") and not automatic:
-                    entry["status"] = "skipped"
+                    reason = "放宽预算后仍超时，需人工确认。"
+                    if item.get("required_cases"):
+                        reason = "测试超时，已保留执行记录，等待对照基线并排查。"
+                    entry.update(status="blocked", reason=reason)
+                elif result.get("no_tests") or result.get("skipped_cases"):
+                    entry["status"] = "blocked"
                 elif entry["status"] == "passed":
                     entry.pop("output", None)
                     if not cached and key:
@@ -115,6 +181,7 @@ def execute(root, tree, jobs, *, event, on_process, cancelled, automatic):
             for entry, _ in jobs:
                 if entry["status"] == "passed":
                     entry.update(status="blocked", reason="验证期间依赖或运行时发生变化，需重新验证。")
+                    results[entry["file"]] = dict(results[entry["file"]], status="blocked", reason=entry["reason"])
         else:
             for key, result in successes:
                 conflict_cache.put(key, result)

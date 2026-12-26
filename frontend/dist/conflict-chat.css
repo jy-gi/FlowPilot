@@ -53,6 +53,9 @@
   font: inherit;
 }
 .ca-review-notice {
+  display: grid;
+  justify-items: end;
+  gap: 6px;
   position: fixed;
   right: 24px;
   bottom: 22px;
@@ -606,6 +609,9 @@
 /* Review blocks share one vertical rhythm. */
 .ca-root .ca-review {
   display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  overflow-wrap: anywhere;
+  background: rgba(230, 250, 242, .65);
   gap: 12px;
 }
 

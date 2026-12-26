@@ -138,6 +138,22 @@ def test_stderr_error_is_not_hidden_by_warning_prefix(invoke):
     assert not result.ok and "failed to write output" in result.error
 
 
+def test_idle_budget_resets_on_activity_and_expires_on_silence(monkeypatch):
+    clock = [0]
+    activity = [0]
+    waits = []
+    def wait(timeout):
+        waits.append(timeout)
+        clock[0] += timeout
+        activity[0] = 500
+        raise subprocess.TimeoutExpired("cli", timeout)
+    cli = cli_runner.cli_agents
+    monkeypatch.setattr(cli, "time", SimpleNamespace(monotonic=lambda: clock[0]))
+    with pytest.raises(subprocess.TimeoutExpired):
+        cli._wait_for_cli_output(SimpleNamespace(wait=wait), 600, lambda: activity[0])
+    assert waits == [600, 500]
+
+
 def test_timeout_retains_thread(invoke):
     result, _ = invoke(START, MESSAGE, timeout=True)
     assert not result.ok and result.metadata["timed_out"]

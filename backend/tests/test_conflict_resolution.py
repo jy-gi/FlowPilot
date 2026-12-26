@@ -91,6 +91,10 @@ def _repo(tmp_path):
     _git(root, "config", "user.name", "Test")
     _git(root, "config", "user.email", "test@example.test")
     (root / "README.md").write_text("seed\n", encoding="utf-8")
+    (root / "AGENTS.md").write_text(
+        "```powershell\npython -m pytest -q\nnode --test\nnpm test\n"
+        "python -m compileall -q backend\n```\n", encoding="utf-8",
+    )
     _git(root, "add", ".")
     _git(root, "commit", "-m", "seed")
     _git(root, "worktree", "add", "-b", "feature/conflict", str(worktree), "main")

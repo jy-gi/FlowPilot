@@ -41,6 +41,145 @@ def _plan(tmp_path, base_files, staged_files, *, conflicts=(), select_optional=T
     )
 
 
+def _case_plan(tmp_path, base_files, staged_files, *, conflicts=(), select_optional=True):
+    root = tmp_path / "repo"
+    root.mkdir()
+    _run(root, "init", "-q")
+    _run(root, "config", "user.name", "Conflict Test")
+    _run(root, "config", "user.email", "conflict@example.test")
+    for name, content in base_files.items():
+        target = root / name
+        target.parent.mkdir(parents=True, exist_ok=True)
+        target.write_text(content, encoding="utf-8")
+    _run(root, "add", ".")
+    _run(root, "commit", "-q", "--allow-empty", "-m", "base")
+    base = _run(root, "rev-parse", "HEAD")
+    for name, content in staged_files.items():
+        target = root / name
+        target.parent.mkdir(parents=True, exist_ok=True)
+        target.write_text(content, encoding="utf-8")
+    _run(root, "add", "-A")
+    tree = _run(root, "write-tree")
+    return selection.case_plan(
+        root, tree, base, base, list(conflicts), select_optional,
+    )
+
+
+def test_python_selection_keeps_only_cases_that_use_changed_source(tmp_path):
+    result = _case_plan(
+        tmp_path,
+        {
+            "backend/core.py": "value = 1\n",
+            "backend/test_core.py": (
+                "from core import value\n"
+                "def test_value():\n"
+                "    assert value > 0\n"
+                "def test_unrelated():\n"
+                "    assert 1 + 1 == 2\n"
+            ),
+        },
+        {"backend/core.py": "value = 2\n"},
+    )
+    group, = result["files"]
+    assert [case["id"] for case in group["cases"]] == [
+        "backend/test_core.py::test_value",
+    ]
+    assert group["cases"][0]["reason"] == "内容引用"
+    assert result["required_cases"] == ["backend/test_core.py::test_value"]
+
+
+def test_changed_python_test_selects_only_changed_case(tmp_path):
+    original = (
+        "def test_changed():\n"
+        "    assert 1 == 1\n"
+        "def test_untouched():\n"
+        "    assert 2 == 2\n"
+    )
+    result = _case_plan(
+        tmp_path,
+        {"backend/test_direct.py": original},
+        {"backend/test_direct.py": original.replace("assert 1 == 1", "assert 2 == 2")},
+    )
+    group, = result["files"]
+    assert [case["name"] for case in group["cases"]] == ["test_changed"]
+    assert group["cases"][0]["reason"] == "直接改动"
+
+
+def test_changed_python_helper_selects_only_cases_that_call_it(tmp_path):
+    original = (
+        "def used():\n"
+        "    return 1\n"
+        "def unused():\n"
+        "    return 2\n"
+        "def test_used():\n"
+        "    assert used() == 1\n"
+        "def test_unused():\n"
+        "    assert unused() == 2\n"
+    )
+    result = _case_plan(
+        tmp_path,
+        {"backend/test_helpers.py": original},
+        {"backend/test_helpers.py": original.replace("return 1", "return 3")},
+    )
+    group, = result["files"]
+    assert [case["name"] for case in group["cases"]] == ["test_used"]
+    assert group["cases"][0]["reason"] == "直接改动"
+
+
+def test_node_selection_keeps_only_cases_that_reference_imported_symbol(tmp_path):
+    result = _case_plan(
+        tmp_path,
+        {
+            "frontend/value.js": "export const value = 1\n",
+            "frontend/value.test.mjs": (
+                "import {value} from './value.js'\n"
+                "test('value changes', () => { if (!value) throw Error('bad') })\n"
+                "test('unrelated case', () => { if (1 + 1 !== 2) throw Error('bad') })\n"
+            ),
+        },
+        {"frontend/value.js": "export const value = 2\n"},
+    )
+    group, = result["files"]
+    assert [case["name"] for case in group["cases"]] == ["value changes"]
+    assert group["cases"][0]["reason"] == "内容引用"
+
+
+def test_changed_node_helper_selects_only_calling_case(tmp_path):
+    original = (
+        "function used() { return 1 }\n"
+        "function unused() { return 2 }\n"
+        "test('used case', () => { if (used() !== 1) throw Error('bad') })\n"
+        "test('unused case', () => { if (unused() !== 2) throw Error('bad') })\n"
+    )
+    result = _case_plan(
+        tmp_path,
+        {"frontend/helper.test.mjs": original},
+        {"frontend/helper.test.mjs": original.replace("return 1", "return 3")},
+    )
+    group, = result["files"]
+    assert [case["name"] for case in group["cases"]] == ["used case"]
+    assert group["cases"][0]["reason"] == "直接改动"
+
+
+def test_node_content_match_follows_shared_helper_dependency(tmp_path):
+    result = _case_plan(
+        tmp_path,
+        {
+            "frontend/value.js": "export const value = 1\n",
+            "frontend/value.test.mjs": (
+                "import {value} from './value.js'\n"
+                "function checkValue() { return value > 0 }\n"
+                "test('value helper', () => { if (!checkValue()) throw Error('bad') })\n"
+                "test('unrelated helper', () => { if (1 + 1 !== 2) throw Error('bad') })\n"
+            ),
+        },
+        {"frontend/value.js": "export const value = 2\n"},
+    )
+    group, = result["files"]
+    assert [case["name"] for case in group["cases"]] == ["value helper"]
+    assert group["cases"][0]["reason"] == "内容引用"
+
+
 def test_build_artifacts_are_ignored_for_matching_and_suite_fallback(tmp_path):
     root, result = _plan(
         tmp_path,

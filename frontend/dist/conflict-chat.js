@@ -66,7 +66,7 @@ export function createConflictFeedback(React, {Button}, request) {
       }
     }, [])
     useEffect(() => {
-      if (open) refresh()
+      refresh()
     }, [open, refresh])
     const active = sessions.some(session => conflictRunning(session.status) || session.batch?.status === 'processing')
     const live = sessions.some(conflictLive)
@@ -85,14 +85,13 @@ export function createConflictFeedback(React, {Button}, request) {
   }
 
   function ReviewNotice({sessions, onOpen}) {
-    const issue = sessions.find(item => !item.archived && item.batch?.current_session_id === item.id
-      && ['paused', 'failed'].includes(item.batch.status))
-    if (issue) return h('div', {className: 'ca-review-notice', role: 'alert'},
-      h(Button, {type: 'button', variant: 'filled', onClick: () => onOpen(issue.id)},
-        `PR #${issue.pr_number} 批次待处理 · 查看原因`))
     const pending = conflictReviewQueue(sessions)
     const first = pending[0]
-    return h('div', {className: 'ca-review-notice', role: 'status'},
+    const issue = sessions.find(item => !item.archived && item.batch?.current_session_id === item.id
+      && ['paused', 'failed'].includes(item.batch.status))
+    return h('div', {className: 'ca-review-notice', role: issue ? 'alert' : 'status'},
+      issue && h(Button, {type: 'button', variant: 'filled', onClick: () => onOpen(issue.id)},
+        `PR #${issue.pr_number} 批次待处理 · 查看原因`),
       first && h(Button, {
         type: 'button', variant: 'filled', onClick: () => onOpen(first.id),
       }, pending.length > 1 ? `${pending.length} 条冲突处理待验收 · 查看结果`

@@ -1,3 +1,4 @@
+import io
 import os
 from pathlib import Path
 import subprocess
@@ -6,6 +7,19 @@ import sys
 import pytest
 
 import check_runner
+
+
+def test_tap_capture_keeps_only_executed_passed_nodes():
+    capture = check_runner._TailCapture(io.BytesIO(
+        b"TAP version 13\n"
+        b"ok 1 - first case\n"
+        b"ok 2 - reused case # SKIP\n"
+        b"not ok 3 - unfinished case\n",
+    ))
+    capture.start()
+    capture.finish()
+    assert capture.node_passed_cases == ["first case"]
+    assert capture.completed == 2
 
 
 def git(root, *args):
