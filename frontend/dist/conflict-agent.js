@@ -199,6 +199,11 @@ export function createConflictAgent(React, glass, Choice, request, githubRequest
     const [selectedPulls, setSelectedPulls] = useState([])
     const [pullError, setPullError] = useState('')
     const [pullBusy, setPullBusy] = useState(false)
+    const [repoLock, setRepoLock] = useState(null)
+    const [repoLockError, setRepoLockError] = useState('')
+    const [repoLockBusy, setRepoLockBusy] = useState(false)
+    const [repoLockActor, setRepoLockActor] = useState('')
+    const [repoLockReason, setRepoLockReason] = useState('')
     const [batchBusy, setBatchBusy] = useState(false)
     const [mergeMode, setMergeMode] = useState('manual')
     const [watchNewPrs, setWatchNewPrs] = useState(false)
@@ -209,6 +214,7 @@ export function createConflictAgent(React, glass, Choice, request, githubRequest
     const [showArchived, setShowArchived] = useState(false)
     const configCollapse = useJellyCollapse(React, openPanel === 'config')
     const pullsCollapse = useJellyCollapse(React, openPanel === 'pulls')
+    const repoLockCollapse = useJellyCollapse(React, openPanel === 'repoLock')
     const archivedCollapse = useJellyCollapse(React, showArchived)
     const [detail, setDetail] = useState(null)
     const [prDialog, setPrDialog] = useState(null)
@@ -298,6 +304,10 @@ export function createConflictAgent(React, glass, Choice, request, githubRequest
       setParallelPrepare(false)
       setPullError('')
       setPullBusy(false)
+      setRepoLock(null)
+      setRepoLockError('')
+      setRepoLockActor('')
+      setRepoLockReason('')
       return () => {
         currentRepo.current = ''
         pullRequest.current++
@@ -319,6 +329,23 @@ export function createConflictAgent(React, glass, Choice, request, githubRequest
         if (version === pullRequest.current) setPullError(problem.message)
       } finally {
         if (version === pullRequest.current) setPullBusy(false)
+      }
+    }
+    const loadRepoLock = async () => {
+      const repo = pullRepo
+      if (!repo || currentRepo.current !== repo) {
+        setRepoLock(null)
+        return
+      }
+      setRepoLockBusy(true)
+      setRepoLockError('')
+      try {
+        const value = await request(`/conflict-agents/repo-lock?repo=${encodeURIComponent(repo)}`)
+        if (currentRepo.current === repo) setRepoLock(value)
+      } catch (problem) {
+        if (currentRepo.current === repo) setRepoLockError(problem.message)
+      } finally {
+        if (currentRepo.current === repo) setRepoLockBusy(false)
       }
     }
     const reloadModels = async () => {
@@ -368,6 +395,10 @@ export function createConflictAgent(React, glass, Choice, request, githubRequest
       }).catch(problem => live && setError(problem.message))
       return () => { live = false }
     }, [initialRequirementId])
+
+    useEffect(() => {
+      if (openPanel === 'repoLock') loadRepoLock()
+    }, [openPanel, pullRepo])
 
     useEffect(() => {
       if (initialSessionId) load(initialSessionId, true).then(onConsumedSession)
@@ -624,6 +655,7 @@ export function createConflictAgent(React, glass, Choice, request, githubRequest
       }
     }
     const lock = detail?.lock
+    const repoLockInfo = repoLock?.lock
     const lockRequest = async action => {
       const id = detail.id
       const version = selection.current
@@ -655,6 +687,42 @@ export function createConflictAgent(React, glass, Choice, request, githubRequest
         setError(problem.message)
       } finally {
         setLockBusy(false)
+      }
+    }
+    const releaseRepoLock = async () => {
+      const repo = pullRepo
+      const info = repoLock?.lock
+      if (!info || !repo || repoLockBusy) return
+      if (!await confirm({
+        title: '手动释放失联仓库锁',
+        message: `确认释放 ${repoLock.repository || repo} 的失联仓库锁？\n`
+          + `持锁会话：${info.session_id || '未知'} · PR #${info.pr || '?'} · ${info.phase || '未知阶段'}`,
+        confirmLabel: '释放',
+        cancelLabel: '取消',
+        danger: true,
+      })) return
+      setRepoLockBusy(true)
+      setRepoLockError('')
+      try {
+        const value = await request('/conflict-agents/repo-lock/release', {
+          method: 'POST',
+          body: JSON.stringify({
+            repo, oid: info.oid, actor: repoLockActor.trim(),
+            reason: repoLockReason.trim(), confirm: true,
+          }),
+        })
+        if (currentRepo.current === repo) {
+          setRepoLock(value)
+          setRepoLockActor('')
+          setRepoLockReason('')
+          setNotice('失联仓库锁已释放，可以重试冲突处理')
+          setTimeout(() => setNotice(''), 5000)
+        }
+        await Promise.all([refresh(), refreshPulls()])
+      } catch (problem) {
+        if (currentRepo.current === repo) setRepoLockError(problem.message)
+      } finally {
+        setRepoLockBusy(false)
       }
     }
     const cancel = async () => {
@@ -926,7 +994,7 @@ export function createConflictAgent(React, glass, Choice, request, githubRequest
           h('h1', null, '冲突合并 Agent'),
           h('p', null, '同步远端 PR，批量解决冲突，逐条验收合并。')),
         h('div', {className: 'ca-actions'},
-          [['config', '执行器配置'], ['pulls', '远端 PR']].map(([id, label]) =>
+          [['config', '执行器配置'], ['pulls', '远端 PR'], ['repoLock', '仓库锁']].map(([id, label]) =>
             h(Button, {key: id, type: 'button', size: 'sm',
               className: 'ca-panel-toggle' + (openPanel === id ? ' active' : ''),
               'aria-expanded': openPanel === id,
@@ -1081,6 +1149,55 @@ export function createConflictAgent(React, glass, Choice, request, githubRequest
             : '每条 PR 测试推送后等待人工验收，确认合并后继续下一条。'),
         activeBatch && h(Button, {type: 'button', size: 'sm', onClick: () => load(activeBatch.id)},
           `查看当前批次 · PR #${activeBatch.pr_number} · ${conflictStatusLabel(activeBatch.batch.status)}`))),
+      repoLockCollapse.present && h('div', {
+        ref: repoLockCollapse.ref,
+        className: 'fp-jelly-collapse',
+        style: repoLockCollapse.exiting ? {pointerEvents: 'none'} : undefined,
+      },
+        h('section', {className: 'ca-pulls ca-repo-lock'},
+          h('div', {className: 'ca-pulls-head'},
+            h('div', null,
+              h('strong', null, '仓库锁'),
+              h('p', {className: 'ca-pull-repo', title: pullRepo}, pullRepo
+                ? `当前项目：${displayRepoName(pullRepo)}${repoLock?.repository ? ' · ' + repoLock.repository : ''}`
+                : '请先在侧栏的「项目设置」中选择 Git 仓库。')),
+            h('div', {className: 'ca-pulls-tools'},
+              h(Button, {
+                type: 'button', size: 'sm', onClick: loadRepoLock,
+                disabled: !pullRepo || repoLockBusy,
+              }, repoLockBusy ? '读取中…' : '刷新仓库锁'))),
+          repoLockError && h('p', {className: 'ca-error', role: 'alert'}, repoLockError),
+          !pullRepo && h('p', {className: 'ca-pull-empty'}, '请先选择 Git 仓库。'),
+          pullRepo && repoLock && !repoLockInfo
+            && h('p', {className: 'ca-pull-empty'},
+              `当前仓库 ${repoLock.repository || pullRepo} 没有冲突处理锁。`),
+          pullRepo && repoLockInfo && h('div', {
+            className: 'ca-repo-lock-card' + (repoLockInfo.lost ? ' ca-warning' : ''),
+          },
+            h('p', {role: 'status'},
+              `PR #${repoLockInfo.pr || '?'} · ${repoLockInfo.phase || '未知阶段'} · 会话 ${repoLockInfo.session_id || '未知'}`,
+              h('br'),
+              `获取于 ${repoLockInfo.acquired ? new Date(repoLockInfo.acquired).toLocaleString() : '未知'}`,
+              ` · 最后续期 ${repoLockInfo.renewed ? new Date(repoLockInfo.renewed).toLocaleString() : '未知'}`,
+              h('br'),
+              repoLockInfo.lost
+                ? repoLockInfo.session_exists === false
+                  ? '锁已失联，且本机已找不到对应会话，可直接释放。'
+                  : '锁已失联，请核实后手动释放。'
+                : '锁仍在有效期内，暂不能从本入口释放。'),
+            repoLockInfo.lost && h('div', {className: 'ca-actions'},
+              h('input', {
+                'aria-label': '仓库锁操作者', placeholder: '操作者', value: repoLockActor,
+                onChange: event => setRepoLockActor(event.target.value),
+              }),
+              h('input', {
+                'aria-label': '仓库锁释放原因', placeholder: '释放原因', value: repoLockReason,
+                onChange: event => setRepoLockReason(event.target.value),
+              }),
+              h(Button, {
+                type: 'button', disabled: repoLockBusy || !repoLockActor.trim() || !repoLockReason.trim(),
+                onClick: releaseRepoLock,
+              }, '手动释放失联锁'))))),
       h('div', {className: 'ca-workspace'},
         !!sessions.length && h('aside', {className: 'ca-sessions'},
           ...sessions.filter(session => !session.archived).map(session => {
