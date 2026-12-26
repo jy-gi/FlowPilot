@@ -93,9 +93,16 @@ test('日志原文通过弹窗预览并按会话分页读取', () => {
   assert.match(source, /command\.outputRef[\s\S]*?h\(OutputText, \{/)
   assert.match(source, /function ToolEventMessage\(\{message, agentId\}\)/)
   assert.match(source, /h\(OutputText, \{item: message, text: detail \|\| message\.content \|\| '（无内容）', agentId, title: eventLabel\}\)/)
-  assert.match(source, /function SubtaskStatusEvent\(\{message, history, task, events = \[\], onOpen, agentId, onPreview\}\)/)
-  assert.match(source, /h\(SubtaskStatusEvent, \{[\s\S]*?agentId: selectedId,[\s\S]*?\}\)/)
+  assert.match(source, /function SubtaskStatusEvent\(\{message, task, events = \[\], onOpen\}\)/)
+  const subtaskRenderCall = source.match(/h\(SubtaskStatusEvent, \{[\s\S]*?\n\s*\}\)/)?.[0] || ''
+  assert.match(subtaskRenderCall, /events: message\.events \|\| \[\]/)
+  assert.match(subtaskRenderCall, /onOpen: openThread/)
+  assert.doesNotMatch(subtaskRenderCall, /history:|agentId:|onPreview:/)
   assert.match(source, /h\(ActivityGroup, \{[\s\S]*?key: message\.id,[\s\S]*?events: message\.events \|\| \[\],[\s\S]*?messages: message\.entries \|\| \[\],[\s\S]*?agentId: selectedId,[\s\S]*?onPreview: openImageGallery/)
   assert.match(source, /h\(ToolEventMessage, \{message, agentId: selectedId\}\)/)
-  assert.match(source, /h\(OutputText, \{[\s\S]*?item: resultEvent,[\s\S]*?text: logEventText\(resultEvent\)/)
+  const subtaskCard = source.slice(
+    source.indexOf('function SubtaskStatusEvent'),
+    source.indexOf('function AuthorizedImage'),
+  )
+  assert.doesNotMatch(subtaskCard, /OutputText|outputReference|AgentReply/)
 })

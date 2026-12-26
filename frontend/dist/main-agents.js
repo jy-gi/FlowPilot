@@ -182,13 +182,6 @@ export function groupSubagentEvents(events = []) {
   return groups
 }
 
-export function subtaskResultText(task, events = []) {
-  const resultEvent = [...(Array.isArray(events) ? events : [])]
-    .reverse()
-    .find(event => event?.kind === 'text' && String(event.detail || '').trim())
-  return String(resultEvent?.detail || task?.result || '')
-}
-
 export function appendTraceEvents(current = [], incoming = []) {
   const merged = Array.isArray(current) ? current.slice() : []
   const seen = new Set(merged.map(event => event?.id).filter(Boolean))
@@ -241,6 +234,53 @@ export function traceEventLabel(event = {}) {
   if (event.kind === 'text') return event.title || '模型输出'
   if (event.kind === 'progress') return event.title || '执行进度'
   return event.title || event.kind || '执行记录'
+}
+
+function commandActivitySummary(command) {
+  const script = String(command || '')
+  if (/\b(pytest|vitest|npm test|node --test)\b/i.test(script)) return '运行测试'
+  if (/\bgit (status|diff|log)\b/i.test(script)) return '核对 Git 变更'
+  if (/\b(rg|Select-String|grep)\b/i.test(script)) return '搜索代码'
+  if (/\b(Get-Content|read_text|cat)\b/i.test(script)) return '读取文件'
+  if (/\b(Get-ChildItem|ls|dir)\b/i.test(script)) return '浏览目录'
+  return '运行终端命令'
+}
+
+function compactSubtaskSummary(value) {
+  const text = String(value || '').replace(/\s+/g, ' ').trim()
+  return text.length > 120 ? `${text.slice(0, 119)}…` : text
+}
+
+function subtaskEventSummary(event = {}) {
+  const kind = event.kind || ''
+  const data = event.data || {}
+  const command = data.command || data.args?.command
+  if (command) return commandActivitySummary(command)
+  if (kind === 'progress') {
+    const summary = compactSubtaskSummary([event.title, event.detail].filter(Boolean).join(' · '))
+    return summary || '正在处理'
+  }
+  if (['tool_call', 'tool_result', 'file_change', 'text'].includes(kind)) return traceEventLabel(event)
+  if (kind === 'error') return '执行遇到错误'
+  return '正在处理'
+}
+
+export function subtaskProgressSummary(status, events = []) {
+  const state = String(status || 'queued')
+  if (!['queued', 'running'].includes(state)) return ''
+  const latest = [...(Array.isArray(events) ? events : [])]
+    .reverse()
+    .find(event => event && (event.kind || event.title || event.detail))
+  const summary = latest ? subtaskEventSummary(latest) : ''
+  if (summary) return summary
+  return state === 'queued' ? '等待执行' : '正在处理'
+}
+
+export function subtaskStatusLabel(status) {
+  const state = String(status || 'queued')
+  if (state === 'failed' || state === 'error') return '执行失败'
+  if (state === 'timeout') return '执行超时'
+  return statusOf({status: state}).label
 }
 
 export function traceEventText(event = {}) {
@@ -1422,15 +1462,7 @@ export function createMainAgents(React, glass, Choice) {
     const args = data.args || {}
     const tool = data.tool || data.name
     const command = data.command || args.command
-    if (command) {
-      const script = String(command)
-      if (/\b(pytest|vitest|npm test|node --test)\b/i.test(script)) return '运行测试'
-      if (/\bgit (status|diff|log)\b/i.test(script)) return '核对 Git 变更'
-      if (/\b(rg|Select-String|grep)\b/i.test(script)) return '搜索代码'
-      if (/\b(Get-Content|read_text|cat)\b/i.test(script)) return '读取文件'
-      if (/\b(Get-ChildItem|ls|dir)\b/i.test(script)) return '浏览目录'
-      return '运行终端命令'
-    }
+    if (command) return commandActivitySummary(command)
     const target = args.title || args.path || args.query
     const label = actions[tool] || (tool ? '调用工具' : event.title)
     return [label, target && String(target).slice(0, 64)].filter(Boolean).join(' · ')
@@ -1736,7 +1768,7 @@ export function createMainAgents(React, glass, Choice) {
       h(OutputText, {item: message, text: detail || message.content || '（无内容）', agentId, title: eventLabel}))
   }
 
-  function SubtaskStatusEvent({message, history, task, events = [], onOpen, agentId, onPreview}) {
+  function SubtaskStatusEvent({message, task, events = [], onOpen}) {
     const meta = message.metadata || {}
     const status = currentSubtaskStatus(task, [message])
     const title = task?.title || meta.title || '子任务'
@@ -1746,104 +1778,33 @@ export function createMainAgents(React, glass, Choice) {
     })
     const executor = task?.executor_name || task?.executor_id
       || meta.executor_name || meta.executor_id || ''
-    const error = ['failed', 'error', 'timeout'].includes(status)
-      ? task?.error || meta.error || ''
-      : ''
-    const running = ['queued', 'running'].includes(status)
-    const resultEvent = running
-      ? null
-      : [...events].reverse().find(event =>
-          event?.kind === 'text' && String(event.detail || '').trim()
-        )
-    const resultText = running ? String(task?.result || '') : subtaskResultText(task, events)
-    const progressEvents = resultEvent
-      ? events.filter(event => event !== resultEvent)
-      : events
-    const progressRows = groupActivityTimeline(progressEvents)
-    const latestEvent = [...progressRows]
-      .reverse()
-      .find(row => row.type === 'activity')
-      ?.items.at(-1)
-    const eventLine = event => {
-      if (!event) return ''
-      if (event.kind === 'text') return String(event.detail || event.title || '').replace(/\s+/g, ' ').slice(0, 180)
-      if (event.kind === 'progress' && event.detail) {
-        return `${event.title || '进度'} · ${event.detail}`.replace(/\s+/g, ' ').slice(0, 180)
-      }
-      return describeActivity(event)
-    }
-    const resultPreview = resultText.replace(/\s+/g, ' ').slice(0, 120)
-    const transitionLabel = {
-      queued: '加入队列',
-      running: '开始执行',
-      done: '完成',
-      failed: '失败',
-      cancelled: '已取消',
-      timeout: '超时',
-    }
+    const progressSummary = subtaskProgressSummary(status, events)
+    const canOpen = Boolean(task?.id && onOpen)
+    const failed = ['failed', 'error', 'timeout'].includes(status)
+    const statusTone = failed ? 'failed' : status
     const body = h(React.Fragment, null,
       h('span', {className: 'ma-subtask-event-actor'}, '子 Agent'),
-      h('strong', null, title),
+      h('strong', {title}, title),
       h('span', {className: 'ma-subtask-type', title: typeLabel}, typeLabel),
-      h('span', {className: 'ma-task-status'}, statusOf({status}).label),
-      executor && h('span', {className: 'ma-subtask-event-executor'}, executor),
-      task && h('span', {className: 'ma-trace-link'}, '打开会话 ›'))
-    return h('article', {className: `ma-subtask-event ma-task-${status}`},
-      task
+      h('span', {className: 'ma-task-status'}, subtaskStatusLabel(status)),
+      executor && h('span', {className: 'ma-subtask-event-executor', title: executor}, executor),
+      canOpen && h('span', {className: 'ma-trace-link'}, '查看详情 ›'))
+    return h('article', {className: `ma-subtask-event ma-task-${statusTone}`},
+      canOpen
         ? h('button', {
             type: 'button',
             className: 'ma-subtask-event-main',
+            'aria-label': `查看子 Agent 详情：${title}`,
             onClick: () => onOpen(task.id),
           }, body)
         : h('div', {className: 'ma-subtask-event-main'}, body),
-      latestEvent && h('div', {className: 'ma-subtask-progress'},
-        h('span', null, running ? '实时进度' : '最后一步'),
-        h('p', null, eventLine(latestEvent))),
-      progressRows.length > 0 && h('div', {className: 'ma-subtask-timeline'},
-        progressRows.map((row, index) => {
-          if (row.type === 'activity') {
-            return h(ActivityGroup, {
-              key: `subtask-activity-${row.items[0]?.id || index}`,
-              events: row.items,
-              agentId,
-              onPreview,
-              className: 'ma-subtask-activity',
-            })
-          }
-          const narrative = traceNarrativeText(row.item)
-          if (!narrative) return null
-          return h('div', {
-            key: row.item.id || `subtask-narrative-${index}`,
-            className: 'ma-subtask-progress ma-subtask-narrative',
-          },
-            h('span', null, traceEventLabel(row.item)),
-            h('p', null, narrative))
-        })),
-      resultText && h('details', {className: 'ma-subtask-result'},
-        h('summary', null,
-          h('strong', null, status === 'failed' ? '失败详情' : '返回内容'),
-          resultPreview && h('span', null, resultPreview)),
-        h('div', {className: 'ma-subtask-result-body'},
-          h(AgentReply, {text: resultText}),
-          resultEvent && outputReference(resultEvent) && h(OutputText, {
-            item: resultEvent,
-            text: logEventText(resultEvent),
-            agentId,
-            title: '子任务返回内容',
-          }))),
-      error && h('pre', {className: 'ma-subtask-event-error'}, error),
-      history.length > 0 && h('details', {className: 'ma-subtask-history'},
-        h('summary', null, `历史状态 · ${history.length} 条`),
-        h('ol', {className: 'ma-subtask-history-list'}, history.map((item, index) => {
-          const itemMeta = item.metadata || {}
-          const itemStatus = itemMeta.status || 'queued'
-          return h('li', {key: item.id || `${message.id || 'subtask'}-history-${index}`},
-            h('time', null, formatTime(item.created)),
-            h('span', {className: 'ma-subtask-history-state'},
-              transitionLabel[itemStatus] || statusOf({status: itemStatus}).label),
-            itemMeta.error && h('span', {className: 'ma-subtask-history-error'}, itemMeta.error))
-        }))),
-      h('time', null, formatTime(message.created)))
+      progressSummary && h('div', {
+        className: 'ma-subtask-progress',
+        role: 'status',
+        'aria-live': 'polite',
+      },
+        h('span', null, status === 'queued' ? '任务进度' : '实时进度'),
+        h('p', {title: progressSummary}, progressSummary)))
   }
 
   function AuthorizedImage({url, localUrl = '', alt = '', className = ''}) {
@@ -4075,12 +4036,9 @@ export function createMainAgents(React, glass, Choice) {
                         return h(SubtaskStatusEvent, {
                           key: message.id,
                           message: subtask.latest,
-                          history: subtask.messages,
                           task,
                           events: message.events || [],
                           onOpen: openThread,
-                          agentId: selectedId,
-                          onPreview: openImageGallery,
                         })
                       }
                     if (message.events || message.entries) {
