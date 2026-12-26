@@ -526,6 +526,96 @@ def test_manual_release_uses_remote_oid_and_keeps_audit(flow):
     assert json.loads(event["data"])["actor"] == "管理员"
 
 
+def test_repo_lock_releases_expired_orphan_after_session_deleted(flow):
+    f = flow
+    owner = conflict_repo_lock.new_owner(f.root, "deleted-session", 208, {
+        "session_id": "deleted-session", "pr": 208, "phase": "验收合并",
+        "acquired": "2020-01-01T00:00:00+00:00",
+        "renewed": "2020-01-01T00:00:00+00:00", "version": 9,
+    })
+    conflict_repo_lock.acquire(f.workspace, owner)
+    prefix = f.url.split("/sessions/", 1)[0]
+    try:
+        status = f.client.get(f"{prefix}/repo-lock", params={"repo": str(f.root)})
+        assert status.status_code == 200, status.text
+        lock = status.json()["lock"]
+        assert lock["session_id"] == "deleted-session"
+        assert lock["session_exists"] is False
+        assert lock["lost"] is True
+        action = {
+            "repo": str(f.root), "oid": owner, "actor": "管理员",
+            "reason": "清理已删除会话的失联锁", "confirm": True,
+        }
+        assert f.client.post(
+            f"{prefix}/repo-lock/release", json={**action, "confirm": False},
+        ).status_code == 422
+        assert f.client.post(
+            f"{prefix}/repo-lock/release", json={**action, "oid": "0" * 40},
+        ).status_code == 409
+        assert conflict_repo_lock.current(f.workspace) == owner
+        released = f.client.post(f"{prefix}/repo-lock/release", json=action)
+        assert released.status_code == 200, released.text
+        assert released.json()["released"] is True
+        assert released.json()["lock"] is None
+        assert not conflict_repo_lock.current(f.workspace)
+        with f.client.app.state.connect() as db:
+            event = db.execute(
+                "SELECT title,data FROM wb_conflict_event WHERE session_id=? "
+                "ORDER BY created DESC LIMIT 1", ("deleted-session",),
+            ).fetchone()
+        assert event["title"] == "手动释放失联仓库锁"
+        assert json.loads(event["data"])["actor"] == "管理员"
+    finally:
+        conflict_repo_lock.release_after_merge(f.workspace, owner)
+
+
+def test_repo_lock_refuses_to_release_live_owner(flow):
+    f = flow
+    stamp = conflict_lease.now()
+    owner = conflict_repo_lock.new_owner(f.root, "active-session", 208, {
+        "session_id": "active-session", "pr": 208, "phase": "验收合并",
+        "acquired": stamp, "renewed": stamp, "version": 10,
+    })
+    conflict_repo_lock.acquire(f.workspace, owner)
+    prefix = f.url.split("/sessions/", 1)[0]
+    try:
+        status = f.client.get(f"{prefix}/repo-lock", params={"repo": str(f.root)})
+        assert status.status_code == 200
+        assert status.json()["lock"]["lost"] is False
+        action = {
+            "repo": str(f.root), "oid": owner, "actor": "管理员",
+            "reason": "误释放检查", "confirm": True,
+        }
+        rejected = f.client.post(f"{prefix}/repo-lock/release", json=action)
+        assert rejected.status_code == 409
+        assert "有效期内" in rejected.text
+        assert conflict_repo_lock.current(f.workspace) == owner
+    finally:
+        conflict_repo_lock.release_after_merge(f.workspace, owner)
+
+
+def test_acquire_points_lost_owner_to_repo_lock_release(flow):
+    f = flow
+    owner = conflict_repo_lock.new_owner(f.root, "deleted-session", 208, {
+        "session_id": "deleted-session", "pr": 208, "phase": "验收合并",
+        "acquired": "2020-01-01T00:00:00+00:00",
+        "renewed": "2020-01-01T00:00:00+00:00", "version": 11,
+    })
+    conflict_repo_lock.acquire(f.workspace, owner)
+    try:
+        with f.client.app.state.connect() as db:
+            lease = conflict_lease.Lease(
+                f.client.app.state.connect, f.workspace,
+                conflict_lease.row(db, f.sid), version=12,
+            )
+            with pytest.raises(conflict_repo_lock.LockNotAcquired) as exc:
+                lease.acquire(db, "冲突处理")
+        assert "请等待处理" not in str(exc.value)
+        assert "仓库锁" in str(exc.value) and "手动释放" in str(exc.value)
+    finally:
+        conflict_repo_lock.release_after_merge(f.workspace, owner)
+
+
 def test_heartbeat_retries_sqlite_busy_with_backoff(monkeypatch, caplog):
     renewed = threading.Event()
     calls = []

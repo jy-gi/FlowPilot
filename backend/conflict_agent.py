@@ -767,6 +767,10 @@ class LockAction(BaseModel):
     confirm: bool = False
 
 
+class RepoLockAction(LockAction):
+    repo: str
+
+
 class MergeBody(BaseModel):
     method: str = "merge"
 
@@ -1534,6 +1538,13 @@ def _lock_workspace(session):
     if session["base_branch"] != "main":
         raise conflict_repo_lock.LockError("冲突处理 Agent 需要目标为 main 的 Pull Request。")
     return workspace
+
+
+def _repo_lock_workspace(repo_root):
+    root = str(repo_root or "").strip()
+    if not root:
+        raise conflict_repo_lock.LockError("请先选择 Git 仓库。", 422)
+    return github_pr._workspace(root, require_upstream=True)
 
 
 def _unchanged_pull(workspace, session, tip):
@@ -3514,6 +3525,43 @@ def register(router: APIRouter, connect, database, wb_scheduler, process_lease):
         if not s:
             raise HTTPException(404, "冲突会话不存在")
         return _lock_workspace(s)
+
+    @sub.get("/repo-lock")
+    def repo_lock_status(repo: str = ""):
+        try:
+            with connect() as conn:
+                _init(conn)
+                workspace = _repo_lock_workspace(repo)
+                info = conflict_lease.inspect(workspace)
+                if info:
+                    local = conn.execute(
+                        "SELECT 1 FROM wb_conflict_session WHERE id=?",
+                        (info.get("session_id") or "",),
+                    ).fetchone()
+                    info["session_exists"] = bool(local)
+                return {
+                    "repo": str(Path(repo).resolve()),
+                    "repository": workspace["base"]["full_name"],
+                    "lock": info,
+                }
+        except errors as exc:
+            raise HTTPException(getattr(exc, "status_code", 502), str(exc)) from exc
+
+    @sub.post("/repo-lock/release")
+    def release_repo_lock(body: RepoLockAction):
+        try:
+            with connect() as conn:
+                _init(conn)
+                workspace = _repo_lock_workspace(body.repo)
+                conflict_lease.release_orphan(conn, workspace, body)
+                return {
+                    "released": True,
+                    "repo": str(Path(body.repo).resolve()),
+                    "repository": workspace["base"]["full_name"],
+                    "lock": conflict_lease.inspect(workspace),
+                }
+        except errors as exc:
+            raise HTTPException(getattr(exc, "status_code", 502), str(exc)) from exc
 
     @sub.get("/sessions/{session_id}/lock")
     def lock_status(session_id: str):
