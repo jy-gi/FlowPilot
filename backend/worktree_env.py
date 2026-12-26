@@ -1,8 +1,10 @@
 """Share the main checkout's ignored test environments with linked worktrees."""
 from __future__ import annotations
 
+import hashlib
 import os
 from pathlib import Path
+import stat
 import subprocess
 import threading
 
@@ -406,6 +408,114 @@ def inspect_removal(
     }
 
 
+def _hash_removal_path(
+    hasher,
+    root: Path,
+    relative: str,
+    *,
+    cancel_event: threading.Event | None = None,
+) -> None:
+    if cancel_event is not None and cancel_event.is_set():
+        raise process_tree.ProcessCancelledError(["worktree-delete"], tree_terminated=True)
+    clean = str(relative or "").rstrip("/")
+    hasher.update(b"\0path\0")
+    hasher.update(clean.encode("utf-8", "surrogatepass"))
+    if not clean or Path(clean).is_absolute() or ".." in Path(clean).parts:
+        raise WorktreeRemovalError("待清理内容路径不合法，无法生成确认快照。")
+    path = root / clean
+    try:
+        info = path.lstat()
+    except FileNotFoundError:
+        hasher.update(b"\0missing\0")
+        return
+    except OSError as exc:
+        raise WorktreeRemovalError(
+            f"无法检查待清理内容 {clean}：{exc}"
+        ) from exc
+    if _is_link(path):
+        try:
+            target = os.readlink(path)
+        except OSError:
+            target = str(path)
+        hasher.update(b"\0link\0")
+        hasher.update(str(target).encode("utf-8", "surrogatepass"))
+        return
+    if stat.S_ISDIR(info.st_mode):
+        hasher.update(b"\0dir\0")
+        try:
+            children = sorted(path.iterdir(), key=lambda child: child.name)
+        except OSError as exc:
+            raise WorktreeRemovalError(
+                f"无法读取待清理目录 {clean}：{exc}"
+            ) from exc
+        for child in children:
+            _hash_removal_path(
+                hasher,
+                root,
+                f"{clean}/{child.name}",
+                cancel_event=cancel_event,
+            )
+        return
+    if stat.S_ISREG(info.st_mode):
+        hasher.update(f"\0file\0{info.st_size}\0".encode("ascii"))
+        try:
+            with path.open("rb") as stream:
+                while True:
+                    if cancel_event is not None and cancel_event.is_set():
+                        raise process_tree.ProcessCancelledError(
+                            ["worktree-delete"], tree_terminated=True,
+                        )
+                    chunk = stream.read(1024 * 1024)
+                    if not chunk:
+                        break
+                    hasher.update(chunk)
+        except process_tree.ProcessCancelledError:
+            raise
+        except OSError as exc:
+            raise WorktreeRemovalError(
+                f"无法读取待清理内容 {clean}：{exc}"
+            ) from exc
+        return
+    hasher.update(f"\0other\0{info.st_mode}\0".encode("ascii"))
+
+
+def removal_confirmation(
+    worktree,
+    issues: dict[str, list[str]],
+    *,
+    cancel_event: threading.Event | None = None,
+) -> dict:
+    """Build a content-bound confirmation token for ignored and untracked paths."""
+    tree = Path(worktree)
+    scope = {
+        "untracked": sorted(set(issues.get("untracked") or [])),
+        "ignored": sorted(set(issues.get("ignored") or [])),
+    }
+    digest = hashlib.sha256()
+    try:
+        root_key = os.path.normcase(str(tree.resolve()))
+    except OSError:
+        root_key = os.path.normcase(str(tree))
+    digest.update(b"flowpilot-worktree-removal-v1\0")
+    digest.update(root_key.encode("utf-8", "surrogatepass"))
+    for category in ("untracked", "ignored"):
+        digest.update(b"\0category\0")
+        digest.update(category.encode("ascii"))
+        for relative in scope[category]:
+            _hash_removal_path(
+                digest,
+                tree,
+                relative,
+                cancel_event=cancel_event,
+            )
+    return {
+        "token": digest.hexdigest(),
+        "scope": scope,
+        "count": len(scope["untracked"]) + len(scope["ignored"]),
+        "message": format_removal_confirmation(scope),
+    }
+
+
 def has_removal_blockers(issues: dict[str, list[str]]) -> bool:
     return any(issues.get(name) for name in ("uncommitted", "untracked", "ignored"))
 
@@ -431,6 +541,34 @@ def format_removal_issues(
         remaining = len(paths) - limit
         if remaining > 0:
             lines.append(f"- 其余 {remaining} 项未列出")
+    return "\n".join(lines)
+
+
+def format_removal_confirmation(
+    issues: dict[str, list[str]],
+    limit: int = REMOVAL_LIST_LIMIT,
+) -> str:
+    """Format the removable scope for a one-time cleanup confirmation prompt."""
+    labels = (
+        ("untracked", "未跟踪文件"),
+        ("ignored", "其他忽略文件"),
+    )
+    lines = ["检测到工作树中有未跟踪或忽略内容。继续后将一并清理："]
+    for key, label in labels:
+        paths = issues.get(key) or []
+        if not paths:
+            continue
+        lines.append(f"{label}（{len(paths)} 项）：")
+        for path in paths[:limit]:
+            lines.append(f"- {path}")
+        remaining = len(paths) - limit
+        if remaining > 0:
+            lines.append(f"- 其余 {remaining} 项未列出")
+    lines.append(
+        "风险：这些内容可能包含 .trash/、backend/data/ 等本地数据，"
+        "不在 Git 分支历史中，删除工作树后将无法通过 Git 恢复。"
+    )
+    lines.append("已跟踪但未提交的代码改动不会放行，仍需先提交或还原。")
     return "\n".join(lines)
 
 

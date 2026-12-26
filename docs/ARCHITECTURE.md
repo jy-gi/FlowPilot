@@ -157,7 +157,7 @@ FlowPilot 采用 **本地优先（Local-First）、单机一体化** 架构，�
 - `GET /api/git/commits?repo=…&ref=…&query=…` 与 `GET /api/git/commits/{sha}?repo=…` 读取提交图、分支/标签装饰、文件 numstat 和 diff。diff 超过 200000 字符时截断并标记。
 - `PUT /api/git/topology/notes` 保存分支负责人、状态、备注和颜色。备注以仓库公共 Git 目录为键，因此在主工作树和链接 worktree 中打开同一仓库时共享。
 - `POST /api/git/branches`、`POST /api/git/branches/delete` 在指定提交创建本地分支或删除本地分支。删除默认使用安全模式，只有用户勾选后才使用强制删除；正在工作树中检出的分支和 `main`/`master` 会被拒绝。
-- `POST /api/git/operations` 执行 `merge` 或 `rebase`；`POST /api/git/worktrees/create|delete|sync|lock` 管理 worktree；`POST /api/git/commit|checkout|fetch|push` 与 `POST /api/git/commits/action` 执行需要干净工作树的写操作。
+- `POST /api/git/operations` 执行 `merge` 或 `rebase`；`POST /api/git/worktrees/create|delete|sync|lock` 管理 worktree。删除 Worktree 时，未提交的已跟踪改动始终以 409 禁止；检测到未跟踪或忽略内容（如 `.trash/`、`backend/data/`）时先返回清理范围、风险和内容快照令牌，确认后单次允许清理。确认后内容变化会返回新快照并要求重新确认；批量删除会先预检全部目标，存在待确认项时不会启动任何删除任务。`POST /api/git/commit|checkout|fetch|push` 与 `POST /api/git/commits/action` 执行需要干净工作树的写操作。
 - `POST /api/git/branches/sync` 按 `remote-to-local`、`local-to-remote` 或 `both` 同步本地分支与其远端上游。执行前始终 Fetch，优先使用分支已配置的远端上游名；远端领先时在干净工作树中快进（未检出分支只安全更新本地引用），本地领先时普通 Push，分叉、未提交改动、锁定或未完成操作时停止，不使用 force，也不自动 merge/rebase。Fetch 本身仍只更新远端跟踪引用。
 - `POST /api/git/fork/sync` 同步 `upstream → origin`：先 Fetch `upstream` 与 `origin`，仅在 `origin` 落后且可快进时把上游引用快进推送到个人 Fork 分支；一致时不写入，Fork 领先时返回 `ahead` 并提示通过 Pull Request 提交，分叉时停止，不使用 force、不自动 merge、不改动本地工作树。`upstream` 领先或缺失分支等失败情况返回明确错误。
 - `POST /api/git/fork/sync-main` 一键同步 `upstream/main → origin/main → 本地 main`：先 Fetch 并完整预检 `origin/main` 与本地 `main`，只有两者均可快进且检出本地 `main` 的工作树干净、未锁定、无未完成 Git 操作时才写入；随后不强推地快进个人 Fork，再更新或创建本地 `main`。任一处领先、分叉或被工作树状态阻塞时在推送前停止；不使用 force、不 reset，也不切换当前工作分支。

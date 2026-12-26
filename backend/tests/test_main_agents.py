@@ -1697,8 +1697,11 @@ def test_cleanup_finished_workspace_removes_local_files_and_keeps_branch(tmp_pat
     rid = insert_claimed_requirement(client, root, wt, branch)
     agent = client.post(f"{WORKBENCH}/main-agents/from-requirement/{rid}").json()
     url = f"{WORKBENCH}/main-agents/{agent['id']}"
-    def remove():
-        return client.request("DELETE", url + "/workspace", json={"branch": branch, "worktree_path": str(wt)})
+    def remove(confirmation_token=""):
+        payload = {"branch": branch, "worktree_path": str(wt)}
+        if confirmation_token:
+            payload["confirmation_token"] = confirmation_token
+        return client.request("DELETE", url + "/workspace", json=payload)
     assert remove().status_code == 409
     with client.app.state.connect() as conn:
         conn.execute("UPDATE requirement SET status='ready', pr_state='open' WHERE id=?", (rid,))
@@ -1725,6 +1728,11 @@ def test_cleanup_finished_workspace_removes_local_files_and_keeps_branch(tmp_pat
     assert remove().status_code == 409
     git(root, "worktree", "unlock", str(wt))
     response = remove()
+    assert response.status_code == 409, response.text
+    detail = response.json()["detail"]
+    assert detail["code"] == "worktree_delete_confirmation_required"
+    assert "- .trash" in detail["confirmation"]["message"] or "- .trash/" in detail["confirmation"]["message"]
+    response = remove(detail["confirmation"]["token"])
     assert response.status_code == 200, response.text
     assert not wt.exists() and root.is_dir()
     git(root, "show-ref", "--verify", "refs/heads/" + branch)
@@ -1861,20 +1869,28 @@ def test_batch_cleanup_is_bound_to_confirmed_targets_and_isolates_failures(tmp_p
         f"{WORKBENCH}/main-agents/{first_agent['id']}/conversation",
     )
     assert before_workspace.status_code == 409
+    batch_items = [
+        {
+            "agent_id": first_agent["id"],
+            "worktree_path": str(first_wt),
+            "branch": first_branch,
+        },
+        {
+            "agent_id": second_agent["id"],
+            "worktree_path": str(second_wt),
+            "branch": second_branch,
+        },
+    ]
     worktree_batch = client.post(
         f"{WORKBENCH}/main-agents/cleanup/worktrees",
-        json={"items": [
-            {
-                "agent_id": first_agent["id"],
-                "worktree_path": str(first_wt),
-                "branch": first_branch,
-            },
-            {
-                "agent_id": second_agent["id"],
-                "worktree_path": str(second_wt),
-                "branch": second_branch,
-            },
-        ]},
+        json={"items": batch_items},
+    )
+    assert worktree_batch.status_code == 409, worktree_batch.text
+    confirmation = worktree_batch.json()["detail"]["items"][0]["confirmation"]
+    batch_items[0]["confirmation_token"] = confirmation["token"]
+    worktree_batch = client.post(
+        f"{WORKBENCH}/main-agents/cleanup/worktrees",
+        json={"items": batch_items},
     )
     assert worktree_batch.status_code == 200, worktree_batch.text
     payload = worktree_batch.json()
@@ -1965,20 +1981,32 @@ def test_batch_cleanup_recovers_multiple_directory_not_empty_residuals(tmp_path,
 
     monkeypatch.setattr(git_tree, "_run", fake_run)
 
+    cleanup_items = [
+        {
+            "agent_id": first_agent["id"],
+            "worktree_path": str(first_wt),
+            "branch": first_branch,
+        },
+        {
+            "agent_id": second_agent["id"],
+            "worktree_path": str(second_wt),
+            "branch": second_branch,
+        },
+    ]
     response = client.post(
         f"{WORKBENCH}/main-agents/cleanup/worktrees",
-        json={"items": [
-            {
-                "agent_id": first_agent["id"],
-                "worktree_path": str(first_wt),
-                "branch": first_branch,
-            },
-            {
-                "agent_id": second_agent["id"],
-                "worktree_path": str(second_wt),
-                "branch": second_branch,
-            },
-        ]},
+        json={"items": cleanup_items},
+    )
+    assert response.status_code == 409, response.text
+    tokens = {
+        item["agent_id"]: item["confirmation"]["token"]
+        for item in response.json()["detail"]["items"]
+    }
+    for item in cleanup_items:
+        item["confirmation_token"] = tokens[item["agent_id"]]
+    response = client.post(
+        f"{WORKBENCH}/main-agents/cleanup/worktrees",
+        json={"items": cleanup_items},
     )
 
     assert response.status_code == 200, response.text

@@ -101,6 +101,7 @@ class WorktreeDeleteRequest(BaseModel):
     repo: str = Field(default="", max_length=4096)
     path: str = Field(min_length=1, max_length=4096)
     force: bool = False
+    confirmation_token: str = Field(default="", max_length=128)
 
 
 class WorktreeBatchDeleteRequest(BaseModel):
@@ -109,6 +110,7 @@ class WorktreeBatchDeleteRequest(BaseModel):
     repo: str = Field(default="", max_length=4096)
     paths: list[str] = Field(default_factory=list, max_length=200)
     force: bool = False
+    confirmations: dict[str, str] = Field(default_factory=dict)
 
 
 class WorktreeSyncRequest(BaseModel):
@@ -2659,7 +2661,12 @@ def _resolve_worktree_for_delete(base: Path, path: str) -> tuple[Path, dict | No
         raise
 
 
-def delete_worktree(repo=None, path="", force=False):
+def _worktree_confirmation_detail(exc):
+    serialize = getattr(exc, "to_detail", None)
+    return serialize() if callable(serialize) else None
+
+
+def delete_worktree(repo=None, path="", force=False, confirmation_token=""):
     import worktree_ops
 
     base = _repo(repo)
@@ -2673,6 +2680,7 @@ def delete_worktree(repo=None, path="", force=False):
             worktree_path=str(target),
             branch=(worktree or {}).get("branch", ""),
             force=bool(force),
+            confirmation_token=str(confirmation_token or ""),
         )
     except worktree_ops.WorktreeBusyError as exc:
         raise GitError(str(exc), status_code=409, detail=exc.active_job) from exc
@@ -2682,7 +2690,7 @@ def delete_worktree(repo=None, path="", force=False):
             timed_out=exc.timed_out,
             tree_terminated=exc.tree_terminated,
             status_code=503 if exc.timed_out else (exc.status_code or 422),
-            detail=exc.state,
+            detail=_worktree_confirmation_detail(exc),
         ) from exc
 
 
@@ -4412,9 +4420,13 @@ def _guard(call):
         return call()
     except GitError as error:
         message = str(error)
-        if getattr(error, "status_code", 400) == 409:
-            raise HTTPException(409, message) from error
         status = 503 if (getattr(error, "timed_out", False) or "未找到 Git" in message or "超时" in message) else 422
+        if getattr(error, "status_code", 400) == 409:
+            status = 409
+        detail = getattr(error, "detail", None)
+        if isinstance(detail, dict):
+            payload = {"message": message, **detail}
+            raise HTTPException(status, payload) from error
         raise HTTPException(status, message) from error
 
 
@@ -4524,7 +4536,10 @@ def register(app, connect):
             snapshot = _ref_snapshot(base)
             try:
                 result = delete_worktree(
-                    repo=body.repo, path=body.path, force=body.force,
+                    repo=body.repo,
+                    path=body.path,
+                    force=body.force,
+                    confirmation_token=body.confirmation_token,
                 )
             except Exception as error:
                 with connect() as conn:
@@ -4539,13 +4554,27 @@ def register(app, connect):
             return result
         return _guard(run)
 
-    def _start_worktree_delete(repo, path, force):
+    def _preflight_worktree_delete(base, target, worktree, confirmation_token):
         import worktree_ops
 
-        base = _repo(repo)
-        target, worktree = _resolve_worktree_for_delete(base, path)
-        if not worktree and not (target.exists() or worktree_env._is_link(target)):
-            raise GitError("找不到这个工作树。")
+        try:
+            return worktree_ops.preflight_worktree_delete(
+                repo=str(base),
+                worktree_path=str(target),
+                confirmation_token=str(confirmation_token or ""),
+            )
+        except worktree_ops.WorktreeBusyError as exc:
+            raise HTTPException(409, str(exc)) from exc
+        except worktree_ops.WorktreeOpError as exc:
+            raise GitError(
+                str(exc),
+                status_code=exc.status_code,
+                detail=_worktree_confirmation_detail(exc),
+            ) from exc
+
+    def _start_worktree_delete_prepared(base, target, worktree, force, confirmation_token):
+        import worktree_ops
+
         key = _repo_key(base)
         head = _head(base)
         before = head["sha"]
@@ -4570,16 +4599,33 @@ def register(app, connect):
                 worktree_path=str(target),
                 branch=(worktree or {}).get("branch", ""),
                 force=bool(force),
+                confirmation_token=str(confirmation_token or ""),
                 on_complete=_record_completion,
             )
         except worktree_ops.WorktreeBusyError as exc:
             raise HTTPException(409, str(exc)) from exc
         except worktree_ops.WorktreeOpError as exc:
-            raise GitError(str(exc), status_code=exc.status_code) from exc
+            raise GitError(
+                str(exc),
+                status_code=exc.status_code,
+                detail=_worktree_confirmation_detail(exc),
+            ) from exc
+
+    def _start_worktree_delete(repo, path, force, confirmation_token=""):
+        base = _repo(repo)
+        target, worktree = _resolve_worktree_for_delete(base, path)
+        if not worktree and not (target.exists() or worktree_env._is_link(target)):
+            raise GitError("找不到这个工作树。")
+        _preflight_worktree_delete(base, target, worktree, confirmation_token)
+        return _start_worktree_delete_prepared(
+            base, target, worktree, force, confirmation_token,
+        )
 
     @router.post("/worktrees/delete/start", status_code=202)
     def api_start_delete_worktree(body: WorktreeDeleteRequest):
-        return _guard(lambda: _start_worktree_delete(body.repo, body.path, body.force))
+        return _guard(lambda: _start_worktree_delete(
+            body.repo, body.path, body.force, body.confirmation_token,
+        ))
 
     @router.post("/worktrees/delete/batch", status_code=202)
     def api_start_batch_delete_worktrees(body: WorktreeBatchDeleteRequest):
@@ -4599,10 +4645,63 @@ def register(app, connect):
                     continue
                 seen.add(norm)
                 paths.append(value)
-            results = []
+            token_map = {}
+            for raw, token in body.confirmations.items():
+                value = str(raw or "").strip()
+                if not value:
+                    continue
+                norm = os.path.normcase(str(Path(value).expanduser().resolve()))
+                token_map[norm] = str(token or "").strip()
+
+            base = _repo(body.repo)
+            prepared = []
+            pending = []
+            failures = []
             for path in paths:
+                norm = os.path.normcase(str(Path(path).expanduser().resolve()))
+                token = token_map.get(norm, "")
                 try:
-                    job = _start_worktree_delete(body.repo, path, body.force)
+                    target, worktree = _resolve_worktree_for_delete(base, path)
+                    if not worktree and not (target.exists() or worktree_env._is_link(target)):
+                        raise GitError("找不到这个工作树。")
+                    _preflight_worktree_delete(base, target, worktree, token)
+                    prepared.append((path, target, worktree, token))
+                except HTTPException as exc:
+                    failures.append({
+                        "path": path,
+                        "ok": False,
+                        "error": exc.detail if isinstance(exc.detail, str) else "工作树删除失败",
+                    })
+                except GitError as exc:
+                    detail = getattr(exc, "detail", None)
+                    if isinstance(detail, dict) and detail.get("code"):
+                        pending.append({
+                            "path": path,
+                            "ok": False,
+                            "code": detail["code"],
+                            "error": str(exc),
+                            "confirmation": detail.get("confirmation"),
+                        })
+                    else:
+                        failures.append({"path": path, "ok": False, "error": str(exc)})
+                except (worktree_ops.WorktreeBusyError, worktree_ops.WorktreeOpError) as exc:
+                    failures.append({"path": path, "ok": False, "error": str(exc)})
+
+            if pending:
+                raise HTTPException(409, {
+                    "code": worktree_ops.WorktreeConfirmationRequired.code,
+                    "message": "部分工作树包含未跟踪或忽略内容，请确认删除范围与风险后重试。",
+                    "requires_confirmation": True,
+                    "items": pending,
+                    "failures": failures,
+                })
+
+            results = list(failures)
+            for path, target, worktree, token in prepared:
+                try:
+                    job = _start_worktree_delete_prepared(
+                        base, target, worktree, body.force, token,
+                    )
                     results.append({"path": path, "ok": True, "job": job})
                 except HTTPException as exc:
                     results.append({
@@ -4620,8 +4719,6 @@ def register(app, connect):
                 "started": started,
                 "failed": len(results) - started,
             }
-
-        return _guard(run)
 
         return _guard(run)
 

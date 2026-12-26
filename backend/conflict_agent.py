@@ -198,6 +198,12 @@ def _now():
     return datetime.now(timezone.utc).isoformat()
 
 
+def _http_detail_text(detail) -> str:
+    if isinstance(detail, dict):
+        return str(detail.get("message") or "请求失败")
+    return str(detail or "")
+
+
 def _dict(row):
     return dict(row) if row else None
 
@@ -591,7 +597,7 @@ def cleanup_worktree_for_branch(repo_root, branch="", worktree_path="", *, conn=
     try:
         remove_clean_worktree(conn, root, target, branch)
     except HTTPException as exc:
-        return {"deleted": False, "reason": exc.detail}
+        return {"deleted": False, "reason": _http_detail_text(exc.detail)}
     with sqlite_runtime.short_transaction(conn, "记录需求工作树清理", immediate=True):
         conn.execute("UPDATE requirement SET worktree='',updated=? WHERE id=?", (_now(), requirement_id))
         conn.execute("""
@@ -1094,14 +1100,15 @@ def _enqueue_remote_pull(conn, workspace, batch_id, order, pull, cfg, *, now=Non
                             conn, root, old_path.resolve(), existing.get("branch") or "",
                         )
                     except HTTPException as exc:
+                        detail = _http_detail_text(exc.detail)
                         _add_event(
                             conn, existing["id"], "progress", "旧 PR 工作树保留",
-                            f"{old_path} · {exc.detail}。旧分支和修改不会丢失。",
+                            f"{old_path} · {detail}。旧分支和修改不会丢失。",
                             commit=False,
                         )
                         raise HTTPException(
                             409,
-                            f"PR #{number} 的原处理工作树仍不可清理，请先处理后再继续：{exc.detail}",
+                            f"PR #{number} 的原处理工作树仍不可清理，请先处理后再继续：{detail}",
                         ) from exc
                     _add_event(
                         conn, existing["id"], "progress", "旧 PR 工作树已归档清理",
@@ -1284,9 +1291,10 @@ def _ensure_remote_worktree(conn, session, *, refresh=False):
         try:
             main_agents.remove_clean_worktree(conn, root, old_path, old_branch)
         except HTTPException as exc:
+            detail = _http_detail_text(exc.detail)
             _add_event(
                 conn, session["id"], "progress", "旧 PR 工作树保留",
-                f"{old_path} · {exc.detail}。旧分支和修改不会丢失。",
+                f"{old_path} · {detail}。旧分支和修改不会丢失。",
             )
         else:
             conn.execute(
@@ -1499,7 +1507,7 @@ def _cleanup_session_worktree(conn, session, *, confirmed_abandon=False):
     try:
         remove_clean_worktree(conn, root, target, branch)
     except HTTPException as exc:
-        return {"deleted": False, "reason": exc.detail}
+        return {"deleted": False, "reason": _http_detail_text(exc.detail)}
     if session.get("source_kind") != "github_pr":
         conn.execute(
             "UPDATE requirement SET worktree='',updated=? "

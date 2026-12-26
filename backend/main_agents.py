@@ -858,6 +858,7 @@ class WorkspaceRebind(BaseModel):
     worktree_path: str = Field(..., min_length=1, max_length=1000)
     branch: str = Field("", max_length=300)
     repo_root: str = Field("", max_length=1000)
+    confirmation_token: str = Field("", max_length=128)
 
 
 class CleanupWorktreeTarget(BaseModel):
@@ -865,11 +866,13 @@ class CleanupWorktreeTarget(BaseModel):
     agent_id: str = Field(..., min_length=1, max_length=200)
     worktree_path: str = Field(..., min_length=1, max_length=1000)
     branch: str = Field(..., min_length=1, max_length=300)
+    confirmation_token: str = Field("", max_length=128)
 
 
 class BatchWorktreeCleanupRequest(BaseModel):
     model_config = ConfigDict(extra="forbid")
     items: list[CleanupWorktreeTarget] = Field(..., min_length=1, max_length=500)
+    dry_run: bool = False
 
 
 class CleanupConversationTarget(BaseModel):
@@ -2214,7 +2217,7 @@ def _check_worktree_db_idle(conn, target) -> None:
         raise HTTPException(409, "正在处理合并冲突。")
 
 
-def remove_clean_worktree(conn, root, target, branch):
+def remove_clean_worktree(conn, root, target, branch, confirmation_token=""):
     root_path = Path(str(root)).resolve()
     target_path = Path(str(target)).resolve()
     if target_path == root_path or not branch or branch in ("main", "master"):
@@ -2228,11 +2231,14 @@ def remove_clean_worktree(conn, root, target, branch):
             worktree_path=str(target_path),
             branch=str(branch),
             force=False,
+            confirmation_token=str(confirmation_token or ""),
             expected_branch=str(branch),
             require_clean_operation=True,
         )
     except worktree_ops.WorktreeBusyError as exc:
         raise HTTPException(409, str(exc)) from exc
+    except worktree_ops.WorktreeConfirmationRequired as exc:
+        raise HTTPException(409, exc.to_detail()) from exc
     except worktree_ops.WorktreeOpError as exc:
         raise HTTPException(503 if exc.timed_out else 409, str(exc)) from exc
 
@@ -8107,8 +8113,15 @@ def register(router: APIRouter, connect, database: str, wb_scheduler):
 
     @router.post("/main-agents/cleanup/worktrees")
     def batch_cleanup_worktrees(body: BatchWorktreeCleanupRequest):
-        results = []
-        for item in body.items:
+        slots = [None] * len(body.items)
+        prepared = []
+        pending = []
+        for index, item in enumerate(body.items):
+            base_item = {
+                "agent_id": item.agent_id,
+                "worktree_path": item.worktree_path,
+                "branch": item.branch,
+            }
             try:
                 spec = _prepare_cleanup_target(
                     item.agent_id,
@@ -8117,30 +8130,69 @@ def register(router: APIRouter, connect, database: str, wb_scheduler):
                         branch=item.branch,
                     ),
                 )
-                _delete_workspace_target(spec)
-                results.append({
-                    "agent_id": item.agent_id,
-                    "worktree_path": item.worktree_path,
-                    "branch": item.branch,
-                    "ok": True,
-                })
             except HTTPException as exc:
                 message = exc.detail if isinstance(exc.detail, str) else "工作树清除失败"
-                results.append({
-                    "agent_id": item.agent_id,
-                    "worktree_path": item.worktree_path,
-                    "branch": item.branch,
-                    "ok": False,
-                    "error": message,
-                })
-            except (worktree_ops.WorktreeBusyError, worktree_ops.WorktreeOpError) as exc:
-                results.append({
-                    "agent_id": item.agent_id,
-                    "worktree_path": item.worktree_path,
-                    "branch": item.branch,
-                    "ok": False,
+                slots[index] = {**base_item, "ok": False, "error": message}
+                continue
+            try:
+                _preflight_cleanup_spec(spec, item.confirmation_token)
+            except worktree_ops.WorktreeConfirmationRequired as exc:
+                detail = exc.to_detail()
+                slots[index] = {
+                    **base_item,
+                    "ok": True,
+                    "requires_confirmation": True,
+                    "code": detail["code"],
                     "error": str(exc),
-                })
+                    "confirmation": detail["confirmation"],
+                }
+                pending.append(slots[index])
+            except worktree_ops.WorktreeBusyError as exc:
+                slots[index] = {**base_item, "ok": False, "error": str(exc)}
+            except worktree_ops.WorktreeOpError as exc:
+                slots[index] = {**base_item, "ok": False, "error": str(exc)}
+            else:
+                slots[index] = {
+                    **base_item,
+                    "ok": True,
+                    "requires_confirmation": False,
+                    "job": None,
+                }
+                prepared.append((index, item, spec))
+
+        if body.dry_run:
+            return {
+                "dry_run": True,
+                "items": slots,
+                "requires_confirmation": bool(pending),
+                "succeeded": 0,
+                "failed": sum(1 for item in slots if item and not item["ok"]),
+            }
+
+        if pending:
+            raise HTTPException(409, {
+                "code": worktree_ops.WorktreeConfirmationRequired.code,
+                "message": "部分工作树包含未跟踪或忽略内容，请确认删除范围与风险后重试。",
+                "requires_confirmation": True,
+                "items": pending,
+                "failures": [item for item in slots if item and not item["ok"]],
+            })
+
+        for index, item, spec in prepared:
+            base_item = {
+                "agent_id": item.agent_id,
+                "worktree_path": item.worktree_path,
+                "branch": item.branch,
+            }
+            try:
+                _delete_workspace_target(spec, item.confirmation_token)
+                slots[index] = {**base_item, "ok": True}
+            except HTTPException as exc:
+                message = exc.detail if isinstance(exc.detail, str) else "工作树清除失败"
+                slots[index] = {**base_item, "ok": False, "error": message}
+            except (worktree_ops.WorktreeBusyError, worktree_ops.WorktreeOpError) as exc:
+                slots[index] = {**base_item, "ok": False, "error": str(exc)}
+        results = [item for item in slots if item is not None]
         succeeded = sum(1 for item in results if item["ok"])
         return {
             "items": results,
@@ -8432,13 +8484,24 @@ def register(router: APIRouter, connect, database: str, wb_scheduler):
                 ) from exc
         return validate_state
 
-    def _delete_workspace_target(spec: dict) -> dict:
+    def _preflight_cleanup_spec(spec: dict, confirmation_token: str = ""):
+        return worktree_ops.preflight_worktree_delete(
+            repo=spec["root"],
+            worktree_path=spec["target"],
+            confirmation_token=str(confirmation_token or ""),
+            expected_branch=spec["branch"],
+            require_clean_operation=False,
+            validate_state=_cleanup_state_validator(spec),
+        )
+
+    def _delete_workspace_target(spec: dict, confirmation_token: str = "") -> dict:
         return worktree_ops.run_worktree_delete_sync(
             entry="main_agent",
             repo=spec["root"],
             worktree_path=spec["target"],
             branch=spec["branch"],
-            force=True,
+            force=False,
+            confirmation_token=str(confirmation_token or ""),
             agent_id=spec["agent_id"],
             expected_branch=spec["branch"],
             require_clean_operation=False,
@@ -8452,9 +8515,11 @@ def register(router: APIRouter, connect, database: str, wb_scheduler):
     def cleanup_workspace(agent_id: str, payload: WorkspaceRebind):
         spec = _prepare_cleanup_target(agent_id, payload)
         try:
-            return _delete_workspace_target(spec)
+            return _delete_workspace_target(spec, payload.confirmation_token)
         except worktree_ops.WorktreeBusyError as exc:
             raise HTTPException(409, str(exc)) from exc
+        except worktree_ops.WorktreeConfirmationRequired as exc:
+            raise HTTPException(409, exc.to_detail()) from exc
         except worktree_ops.WorktreeOpError as exc:
             raise HTTPException(503 if exc.timed_out else 409, str(exc)) from exc
 
@@ -8463,12 +8528,14 @@ def register(router: APIRouter, connect, database: str, wb_scheduler):
         spec = _prepare_cleanup_target(agent_id, payload)
 
         try:
+            _preflight_cleanup_spec(spec, payload.confirmation_token)
             return worktree_ops.start_worktree_delete_job(
                 entry="main_agent",
                 repo=spec["root"],
                 worktree_path=spec["target"],
                 branch=spec["branch"],
-                force=True,
+                force=False,
+                confirmation_token=payload.confirmation_token,
                 agent_id=agent_id,
                 expected_branch=spec["branch"],
                 require_clean_operation=False,
@@ -8479,6 +8546,8 @@ def register(router: APIRouter, connect, database: str, wb_scheduler):
             )
         except worktree_ops.WorktreeBusyError as exc:
             raise HTTPException(409, str(exc)) from exc
+        except worktree_ops.WorktreeConfirmationRequired as exc:
+            raise HTTPException(409, exc.to_detail()) from exc
         except worktree_ops.WorktreeOpError as exc:
             raise HTTPException(503 if exc.timed_out else 409, str(exc)) from exc
 

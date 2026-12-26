@@ -1097,6 +1097,11 @@
   margin-top:14px;padding-top:14px;border-top:1px solid #dbe7f5;
 }
 .gt-worktree-confirm h3,.gt-worktree-create h3{margin:0 0 4px;font-size:14px;color:var(--navy)}
+.gt-delete-confirm-scope{display:grid;gap:7px;max-height:240px;overflow:auto;padding:10px 12px;
+  border:1px solid #efc9c3;border-radius:13px;background:#fff6f3;color:#7c3127;font-size:12px;line-height:1.6}
+.gt-delete-confirm-scope strong{display:block;font-size:12.5px;overflow-wrap:anywhere}
+.gt-delete-confirm-scope p{margin:0;color:#8a5047;font-size:11.5px;line-height:1.6;white-space:pre-line;overflow-wrap:anywhere}
+.gt-delete-confirm-item+.gt-delete-confirm-item{padding-top:7px;border-top:1px solid #f0d7d2}
 @media(min-width:680px){
   .gt-worktree-create{grid-template-columns:repeat(2,minmax(0,1fr));column-gap:14px}
   .gt-worktree-create>h3,

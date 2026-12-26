@@ -51,6 +51,18 @@ def _drop_worktree_registration(target: Path) -> None:
         gitfile.unlink()
 
 
+def _delete_with_confirmation(repo: Path, target: Path, **kwargs):
+    try:
+        return git_tree.delete_worktree(str(repo), path=str(target), **kwargs)
+    except git_tree.GitError as exc:
+        detail = exc.detail or {}
+        assert detail.get("code") == "worktree_delete_confirmation_required"
+        token = detail["confirmation"]["token"]
+        return git_tree.delete_worktree(
+            str(repo), path=str(target), confirmation_token=token, **kwargs,
+        )
+
+
 @pytest.fixture
 def repo(tmp_path: Path) -> Path:
     r = tmp_path / "repo"
@@ -128,6 +140,98 @@ def test_active_worktree_data_link_is_removed_without_touching_repo(repo: Path, 
     assert (data / "keep.txt").read_text(encoding="utf-8") == "important"
 
 
+def test_delete_worktree_confirms_ignored_and_untracked_scope_once(repo: Path, tmp_path: Path):
+    (repo / ".gitignore").write_text(
+        ".venv/\nnode_modules/\n.trash/\nbackend/data/\n",
+        encoding="utf-8",
+    )
+    (repo / "backend").mkdir()
+    (repo / "backend" / "keep.txt").write_text("tracked\n", encoding="utf-8")
+    _git(repo, "add", ".gitignore", "backend/keep.txt")
+    _git(repo, "commit", "-m", "ignore local data")
+
+    target = tmp_path / "wt-confirm"
+    git_tree.create_worktree(
+        str(repo),
+        path=str(target),
+        branch="feat/confirm",
+        create=True,
+        start="HEAD",
+    )
+    (target / ".trash").mkdir()
+    (target / ".trash" / "old.txt").write_text("old", encoding="utf-8")
+    (target / "backend" / "data").mkdir()
+    (target / "backend" / "data" / "state.db").write_text("db", encoding="utf-8")
+    (target / "notes.txt").write_text("notes", encoding="utf-8")
+
+    with pytest.raises(git_tree.GitError) as caught:
+        git_tree.delete_worktree(str(repo), path=str(target), force=True)
+    detail = caught.value.detail
+    assert detail["code"] == "worktree_delete_confirmation_required"
+    confirmation = detail["confirmation"]
+    assert ".trash/" in confirmation["scope"]["ignored"]
+    assert "backend/data/" in confirmation["scope"]["ignored"]
+    assert "notes.txt" in confirmation["scope"]["untracked"]
+    assert "无法通过 Git 恢复" in confirmation["message"]
+    assert target.is_dir()
+    first_token = confirmation["token"]
+
+    with pytest.raises(git_tree.GitError) as invalid:
+        git_tree.delete_worktree(
+            str(repo), path=str(target), confirmation_token="错误令牌",
+        )
+    assert invalid.value.detail["confirmation"]["token"] == first_token
+    assert target.is_dir()
+
+    (target / ".trash" / "old.txt").write_text("changed", encoding="utf-8")
+    with pytest.raises(git_tree.GitError) as changed:
+        git_tree.delete_worktree(
+            str(repo), path=str(target), confirmation_token=first_token,
+        )
+    refreshed = changed.value.detail["confirmation"]
+    assert refreshed["token"] != first_token
+    assert target.is_dir()
+
+    removed = git_tree.delete_worktree(
+        str(repo),
+        path=str(target),
+        confirmation_token=refreshed["token"],
+    )
+    assert removed["path"] == str(target.resolve())
+    assert not target.exists()
+
+
+def test_delete_worktree_blocks_tracked_changes_after_confirmation(
+    repo: Path, tmp_path: Path,
+):
+    target = tmp_path / "wt-tracked-change"
+    git_tree.create_worktree(
+        str(repo),
+        path=str(target),
+        branch="feat/tracked-change",
+        create=True,
+        start="HEAD",
+    )
+    (target / "notes.txt").write_text("local", encoding="utf-8")
+    with pytest.raises(git_tree.GitError) as caught:
+        git_tree.delete_worktree(str(repo), path=str(target))
+    token = caught.value.detail["confirmation"]["token"]
+
+    (target / "README.md").write_text("uncommitted tracked change\n", encoding="utf-8")
+    with pytest.raises(git_tree.GitError) as blocked:
+        git_tree.delete_worktree(
+            str(repo),
+            path=str(target),
+            force=True,
+            confirmation_token=token,
+        )
+    message = str(blocked.value)
+    assert "未提交改动" in message
+    assert "- README.md" in message
+    assert target.is_dir()
+    assert (target / "notes.txt").read_text(encoding="utf-8") == "local"
+
+
 def test_dir_only_data_link_is_recovered_safely(repo: Path, tmp_path: Path):
     data = repo / "data"
     data.mkdir()
@@ -141,6 +245,39 @@ def test_dir_only_data_link_is_recovered_safely(repo: Path, tmp_path: Path):
     assert result.get("recovered") is True
     assert not orphan.exists()
     assert (data / "keep.txt").read_text(encoding="utf-8") == "important"
+
+
+def test_dir_only_confirmation_hashes_every_file_beyond_display_limit(
+    repo: Path, tmp_path: Path,
+):
+    orphan = tmp_path / "wt-large-orphan"
+    git_tree.create_worktree(
+        str(repo),
+        path=str(orphan),
+        branch="feat/large-orphan",
+        create=True,
+        start="HEAD",
+    )
+    _drop_worktree_registration(orphan)
+    for index in range(worktree_env.REMOVAL_LIST_LIMIT + 4):
+        (orphan / f"file-{index:02d}.txt").write_text(str(index), encoding="utf-8")
+
+    with pytest.raises(git_tree.GitError) as caught:
+        git_tree.delete_worktree(str(repo), path=str(orphan))
+    first = caught.value.detail["confirmation"]
+    assert first["count"] >= worktree_env.REMOVAL_LIST_LIMIT + 4
+    assert f"file-{worktree_env.REMOVAL_LIST_LIMIT + 3:02d}.txt" in first["scope"]["untracked"]
+
+    last = orphan / f"file-{worktree_env.REMOVAL_LIST_LIMIT + 3:02d}.txt"
+    last.write_text("changed", encoding="utf-8")
+    with pytest.raises(git_tree.GitError) as changed:
+        git_tree.delete_worktree(
+            str(repo),
+            path=str(orphan),
+            confirmation_token=first["token"],
+        )
+    assert changed.value.detail["confirmation"]["token"] != first["token"]
+    assert orphan.is_dir()
 
 
 def test_locked_worktree_remains_protected_even_with_force(repo: Path, tmp_path: Path):
@@ -305,7 +442,7 @@ def test_git_remove_leaving_orphan_dir_is_cleaned(repo: Path, tmp_path: Path, mo
 
     monkeypatch.setattr(git_tree, "_run", fake_run)
 
-    result = git_tree.delete_worktree(str(repo), path=str(target), force=True)
+    result = _delete_with_confirmation(repo, target, force=True)
 
     assert result["path"] == str(target.resolve())
     assert not target.exists()
@@ -345,7 +482,7 @@ def test_git_remove_directory_not_empty_after_registration_removed_recovers(
 
     monkeypatch.setattr(git_tree, "_run", fake_run)
 
-    result = git_tree.delete_worktree(str(repo), path=str(target), force=True)
+    result = _delete_with_confirmation(repo, target, force=True)
 
     assert result["path"] == str(target.resolve())
     assert result["branch"] == branch
@@ -417,7 +554,7 @@ def test_persistent_residual_directory_occupation_fails_after_limited_retries(
     monkeypatch.setattr(worktree_ops.time, "sleep", lambda _seconds: None)
 
     with pytest.raises(git_tree.GitError) as caught:
-        git_tree.delete_worktree(str(repo), path=str(target), force=True)
+        _delete_with_confirmation(repo, target, force=True)
 
     assert "清理残留目录失败" in str(caught.value)
     assert calls["count"] == worktree_ops.REMOVAL_RETRY_ATTEMPTS

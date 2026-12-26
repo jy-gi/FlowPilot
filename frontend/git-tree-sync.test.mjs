@@ -6,14 +6,18 @@ import {
   agentWorktreeLabel,
   branchSyncItems,
   defaultSyncBranch,
+  gitTreeErrorDetail,
   ignoreCandidateFiles,
   loadTopology,
+  parseWorktreeDeleteConfirmation,
   preloadTopology,
   preferredRepoPath,
   removeRecentPath,
   switchableBranches,
   topologyBranch,
   watchUpstreamMain,
+  worktreeBatchConfirmationTokens,
+  worktreeBatchDeleteConfirmations,
 } from './dist/git-tree.js'
 
 test('branch sync options include remote-only branches with a clear label', () => {
@@ -87,6 +91,55 @@ test('manual gitignore selection lists only untracked files except gitignore its
   assert.deepEqual(ignoreCandidateFiles(files), [
     {path: 'build.log', untracked: true, conflict: false},
   ])
+})
+
+test('worktree deletion extracts one-time cleanup confirmation without treating stale errors as prompts', () => {
+  const confirmation = {
+    token: 'snapshot-a',
+    scope: {untracked: [], ignored: ['.trash/']},
+    message: '将清理 .trash/',
+  }
+  assert.deepEqual(
+    parseWorktreeDeleteConfirmation({
+      code: 'worktree_delete_confirmation_required',
+      confirmation,
+    }),
+    confirmation,
+  )
+  assert.equal(parseWorktreeDeleteConfirmation({code: 'other', confirmation}), null)
+  assert.equal(parseWorktreeDeleteConfirmation(null), null)
+  const serialized = {
+    code: 'worktree_delete_confirmation_required',
+    confirmation,
+    message: '请确认',
+  }
+  const problem = Object.assign(new Error(JSON.stringify(serialized)), {detail: undefined})
+  assert.deepEqual(gitTreeErrorDetail(problem), serialized)
+  assert.deepEqual(parseWorktreeDeleteConfirmation(problem), confirmation)
+  assert.equal(gitTreeErrorDetail(new Error('plain failure')), null)
+})
+
+test('batch worktree confirmation tokens stay bound to each selected path', () => {
+  const detail = {
+    code: 'worktree_delete_confirmation_required',
+    items: [
+      {path: 'D:/repo-a', confirmation: {token: 'token-a'}},
+      {path: 'D:/repo-b', error: '已锁定'},
+      {path: 'D:/repo-c', confirmation: {token: 'token-c'}},
+    ],
+  }
+  const items = worktreeBatchDeleteConfirmations(detail)
+  assert.deepEqual(items.map(item => item.path), ['D:/repo-a', 'D:/repo-c'])
+  assert.deepEqual(worktreeBatchConfirmationTokens(items), {
+    'D:/repo-a': 'token-a',
+    'D:/repo-c': 'token-c',
+  })
+  const source = readFileSync(new URL('./dist/git-tree.js', import.meta.url), 'utf8')
+  assert.doesNotMatch(source, /强制删除有未提交改动的工作树/)
+  assert.match(source, /worktree_delete_confirmation_required/)
+  assert.match(source, /confirmation_token:/)
+  assert.match(source, /parseWorktreeDeleteConfirmation\(problem\)/)
+  assert.match(source, /worktreeBatchDeleteConfirmations\(problem\)/)
 })
 
 test('removing one recent repository keeps every other history item', () => {

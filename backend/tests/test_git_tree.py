@@ -1341,3 +1341,103 @@ def test_api_batch_delete_worktrees_starts_jobs_and_reports_failures(
         branches = git(repo, "branch", "--format=%(refname:short)").splitlines()
         assert "feature/topology" in branches
         assert "batch/extra" in branches
+
+
+def test_api_worktree_delete_requires_fresh_confirmation_snapshot(
+    repository, service,
+):
+    repo, worktree = repository
+    (repo / ".git" / "info" / "exclude").write_text(".trash/\n", encoding="utf-8")
+    (worktree / ".trash").mkdir()
+    trash_file = worktree / ".trash" / "old.txt"
+    trash_file.write_text("first", encoding="utf-8")
+
+    with service() as client:
+        first = client.post("/api/git/worktrees/delete/start", json={
+            "repo": str(repo), "path": str(worktree),
+        })
+        assert first.status_code == 409, first.text
+        detail = first.json()["detail"]
+        assert detail["code"] == "worktree_delete_confirmation_required"
+        confirmation = detail["confirmation"]
+        assert ".trash/" in confirmation["scope"]["ignored"]
+        assert "无法通过 Git 恢复" in confirmation["message"]
+        old_token = confirmation["token"]
+        assert worktree.is_dir()
+
+        trash_file.write_text("changed", encoding="utf-8")
+        stale = client.post("/api/git/worktrees/delete/start", json={
+            "repo": str(repo),
+            "path": str(worktree),
+            "confirmation_token": old_token,
+        })
+        assert stale.status_code == 409, stale.text
+        refreshed = stale.json()["detail"]["confirmation"]
+        assert refreshed["token"] != old_token
+        assert worktree.is_dir()
+
+        started = client.post("/api/git/worktrees/delete/start", json={
+            "repo": str(repo),
+            "path": str(worktree),
+            "confirmation_token": refreshed["token"],
+        })
+        assert started.status_code == 202, started.text
+        job_id = started.json()["job_id"]
+        deadline = time.time() + 30
+        status = ""
+        while time.time() < deadline:
+            status = client.get(
+                f"/api/git/worktrees/delete/jobs/{job_id}",
+            ).json()["status"]
+            if status in ("succeeded", "failed", "cancelled"):
+                break
+            time.sleep(0.1)
+        assert status == "succeeded"
+        assert not worktree.exists()
+
+
+def test_api_batch_delete_prompts_before_starting_any_job(
+    repository, service, tmp_path,
+):
+    repo, worktree = repository
+    extra = tmp_path / "batch-confirm"
+    git(repo, "worktree", "add", "-b", "batch/confirm", str(extra), "main")
+    (worktree / "data").mkdir()
+    (worktree / "data" / "local.txt").write_text("local", encoding="utf-8")
+
+    with service() as client:
+        first = client.post("/api/git/worktrees/delete/batch", json={
+            "repo": str(repo),
+            "paths": [str(worktree), str(extra)],
+        })
+        assert first.status_code == 409, first.text
+        detail = first.json()["detail"]
+        assert detail["code"] == "worktree_delete_confirmation_required"
+        assert len(detail["items"]) == 1
+        assert detail["items"][0]["path"] == str(worktree)
+        assert worktree.is_dir() and extra.is_dir()
+        token = detail["items"][0]["confirmation"]["token"]
+
+        started = client.post("/api/git/worktrees/delete/batch", json={
+            "repo": str(repo),
+            "paths": [str(worktree), str(extra)],
+            "confirmations": {str(worktree): token},
+        })
+        assert started.status_code == 202, started.text
+        body = started.json()
+        assert body["started"] == 2 and body["failed"] == 0
+        job_ids = [item["job"]["job_id"] for item in body["items"] if item["ok"]]
+        deadline = time.time() + 30
+        statuses = []
+        while time.time() < deadline:
+            statuses = [
+                client.get(
+                    f"/api/git/worktrees/delete/jobs/{job_id}",
+                ).json()["status"]
+                for job_id in job_ids
+            ]
+            if all(status in ("succeeded", "failed", "cancelled") for status in statuses):
+                break
+            time.sleep(0.1)
+        assert statuses == ["succeeded", "succeeded"]
+        assert not worktree.exists() and not extra.exists()

@@ -93,9 +93,54 @@ export async function request(path, options = {}, retry = true) {
   try { data = await response.json() } catch {}
   if (!response.ok) {
     const message = data?.detail
-    throw new Error(typeof message === 'string' ? message : `请求失败（${response.status}）`)
+    const text = typeof message === 'string'
+      ? message
+      : (message?.message || `请求失败（${response.status}）`)
+    const error = new Error(text)
+    error.status = response.status
+    error.detail = message
+    throw error
   }
   return data
+}
+
+export function workspaceCleanupConfirmation(detail) {
+  return detail?.code === 'worktree_delete_confirmation_required' ? detail : null
+}
+
+export function workspaceBatchCleanupPlan(targets = [], previewItems = []) {
+  const pending = (previewItems || []).filter(
+    item => item?.requires_confirmation && item?.confirmation,
+  )
+  const blocked = (previewItems || []).filter(item => item && !item.ok)
+  const tokens = Object.fromEntries(pending.map(item => [
+    item.agent_id, String(item.confirmation?.token || ''),
+  ]))
+  let message = ''
+  if (pending.length) {
+    const sections = pending.slice(0, 5)
+      .map(item => `${item.worktree_path}\n${item.confirmation.message || item.error || ''}`)
+      .join('\n\n')
+    const remaining = pending.length > 5
+      ? `\n\n另有 ${pending.length - 5} 个工作树需要确认。`
+      : ''
+    message = `检测到以下工作树包含未跟踪或忽略内容。继续后将清理并删除这些工作树及本地内容（分支保留）：\n\n${sections}${remaining}`
+  } else {
+    message = `将清除 ${(targets || []).length} 个已完成工作树：移除工作树目录及 Git 工作树登记，删除未跟踪或忽略内容（包括 data/、.trash/ 和缓存），保留 Git 分支；已跟踪但未提交的代码改动会被阻止。`
+  }
+  if (blocked.length) {
+    message += `\n\n以下工作树当前不会清除：\n${blocked.slice(0, 5)
+      .map(item => `${item.worktree_path}（${item.error || '状态已变化'}）`)
+      .join('\n')}`
+  }
+  message += '\n\n确认一次处理全部目标吗？'
+  return {
+    pending,
+    blocked,
+    tokens,
+    message,
+    confirmLabel: pending.length ? '确认清理并删除' : '清除工作树',
+  }
 }
 
 const STATUS = {
@@ -2782,16 +2827,50 @@ export function createMainAgents(React, glass, Choice) {
       }
     }
 
+    async function cleanupWorkspaceWithConfirmation(action) {
+      let token = ''
+      for (let attempt = 0; attempt < 3; attempt += 1) {
+        try {
+          return await action(token)
+        } catch (problem) {
+          const detail = workspaceCleanupConfirmation(problem?.detail)
+          if (!detail) throw problem
+          const confirmation = detail.confirmation || {}
+          const confirmed = await confirm({
+            title: '确认清理工作树',
+            message: confirmation.message || detail.message || '检测到未跟踪或忽略内容。',
+            confirmLabel: '确认清理并删除',
+            cancelLabel: '取消',
+            danger: true,
+          })
+          if (!confirmed) return null
+          token = String(confirmation.token || '')
+          if (!token) throw problem
+        }
+      }
+      throw new Error('工作树内容在确认期间发生变化，请稍后重试。')
+    }
+
     async function releaseWorkspace(target = selected) {
       if (!target?.can_cleanup || cleaning || !isCompletedWorkspace(target)) return
       const agentId = target.id
       setCleaning(true)
       setError('')
       try {
-        const started = await request('/main-agents/' + encodeURIComponent(agentId) + '/workspace/cleanup', {
-          method: 'POST',
-          body: JSON.stringify({worktree_path: target.worktree_path, branch: target.branch}),
-        })
+        const started = await cleanupWorkspaceWithConfirmation(
+          token => request('/main-agents/' + encodeURIComponent(agentId) + '/workspace/cleanup', {
+            method: 'POST',
+            body: JSON.stringify({
+              worktree_path: target.worktree_path,
+              branch: target.branch,
+              confirmation_token: token,
+            }),
+          }),
+        )
+        if (!started) {
+          setCleaning(false)
+          return
+        }
         if (selectedRef.current === agentId) setCleanupJob(started)
         setCleaning(started?.status === 'running')
       } catch (problem) {
@@ -3414,13 +3493,17 @@ export function createMainAgents(React, glass, Choice) {
       setCleaning(true)
       setError('')
       try {
-        await request(`/main-agents/${encodeURIComponent(agent.id)}/workspace`, {
-          method: 'DELETE',
-          body: JSON.stringify({
-            worktree_path: agent.worktree_path,
-            branch: agent.branch,
+        const removed = await cleanupWorkspaceWithConfirmation(
+          token => request(`/main-agents/${encodeURIComponent(agent.id)}/workspace`, {
+            method: 'DELETE',
+            body: JSON.stringify({
+              worktree_path: agent.worktree_path,
+              branch: agent.branch,
+              confirmation_token: token,
+            }),
           }),
-        })
+        )
+        if (!removed) return
         setNotice(`已清除“${agent.requirement_title}”的工作树，分支已保留。`)
         await loadAgents(selectedId, true)
       } catch (problem) {
@@ -3446,27 +3529,48 @@ export function createMainAgents(React, glass, Choice) {
     async function cleanupCompletedWorktrees() {
       const targets = agents.filter(isCompletedWorkspace)
       if (!targets.length || batchCleanup) return
-      const confirmed = await confirm({
-        title: '清除已完成工作树',
-        message: `将清除 ${targets.length} 个已完成工作树：移除工作树目录及 Git 工作树登记，删除全部本地内容（包括未提交改动、未跟踪文件、data/、.trash/ 和缓存），保留 Git 分支。\n\n确认一次处理全部目标吗？`,
-        confirmLabel: '清除工作树',
-        cancelLabel: '取消',
-        danger: true,
-      })
-      if (!confirmed) return
       setBatchCleanup('worktrees')
       setError('')
       try {
-        const data = await request('/main-agents/cleanup/worktrees', {
-          method: 'POST',
-          body: JSON.stringify({
-            items: targets.map(agent => ({
-              agent_id: agent.id,
-              worktree_path: agent.worktree_path,
-              branch: agent.branch,
-            })),
-          }),
-        })
+        const items = targets.map(agent => ({
+          agent_id: agent.id,
+          worktree_path: agent.worktree_path,
+          branch: agent.branch,
+        }))
+        let data = null
+        for (let attempt = 0; attempt < 3; attempt += 1) {
+          const preview = await request('/main-agents/cleanup/worktrees', {
+            method: 'POST',
+            body: JSON.stringify({dry_run: true, items}),
+          })
+          const previewItems = Array.isArray(preview?.items) ? preview.items : []
+          const plan = workspaceBatchCleanupPlan(targets, previewItems)
+          const confirmed = await confirm({
+            title: '清除已完成工作树',
+            message: plan.message,
+            confirmLabel: plan.confirmLabel,
+            cancelLabel: '取消',
+            danger: true,
+          })
+          if (!confirmed) return
+          try {
+            data = await request('/main-agents/cleanup/worktrees', {
+              method: 'POST',
+              body: JSON.stringify({
+                items: items.map(item => ({
+                  ...item,
+                  confirmation_token: plan.tokens[item.agent_id] || '',
+                })),
+              }),
+            })
+            break
+          } catch (problem) {
+            if (workspaceCleanupConfirmation(problem?.detail)
+                && attempt < 2) continue
+            throw problem
+          }
+        }
+        if (!data) return
         const failed = (data?.items || []).filter(item => !item.ok)
         await loadAgents(selectedId, true)
         if (selectedId) await loadDetail(selectedId, true)

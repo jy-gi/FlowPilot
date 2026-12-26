@@ -106,6 +106,48 @@ export function ignoreCandidateFiles(files = []) {
     && file.path && file.path !== '.gitignore')
 }
 
+export function gitTreeErrorDetail(problem) {
+  if (problem && typeof problem === 'object'
+      && (typeof problem.code === 'string' || 'requires_confirmation' in problem)) {
+    return problem
+  }
+  const values = [problem?.detail, problem?.message]
+  for (const value of values) {
+    if (value && typeof value === 'object') return value
+    if (typeof value !== 'string' || !value.trim().startsWith('{')) continue
+    try {
+      const parsed = JSON.parse(value)
+      if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) return parsed
+    } catch {
+      // Non-JSON messages are ordinary errors.
+    }
+  }
+  return null
+}
+
+export function parseWorktreeDeleteConfirmation(detail) {
+  detail = gitTreeErrorDetail(detail)
+  if (detail?.code !== 'worktree_delete_confirmation_required' || !detail.confirmation) {
+    return null
+  }
+  return detail.confirmation
+}
+
+export function worktreeBatchDeleteConfirmations(detail) {
+  detail = gitTreeErrorDetail(detail)
+  if (detail?.code !== 'worktree_delete_confirmation_required'
+      || !Array.isArray(detail.items)) {
+    return []
+  }
+  return detail.items.filter(item => item?.path && item?.confirmation?.token)
+}
+
+export function worktreeBatchConfirmationTokens(items = []) {
+  return Object.fromEntries((items || [])
+    .filter(item => item?.path && item?.confirmation?.token)
+    .map(item => [item.path, item.confirmation.token]))
+}
+
 function dateText(value) {
   if (!value) return ''
   const date = new Date(value)
@@ -146,6 +188,8 @@ function withRepo(repo, params = {}) {
 }
 
 function problemText(problem) {
+  const detail = gitTreeErrorDetail(problem)
+  if (typeof detail?.message === 'string' && detail.message.trim()) return detail.message
   return String(problem).replace(/^Error:\s*/, '')
 }
 
@@ -1510,7 +1554,8 @@ export function createGitTree(React, glass, request, Choice) {
     const [cancellingJobId, setCancellingJobId] = useState('')
     const [worktreeSelected, setWorktreeSelected] = useState([])
     const [batchDeleteOpen, setBatchDeleteOpen] = useState(false)
-    const [batchDeleteForce, setBatchDeleteForce] = useState(false)
+    const [worktreeDeleteConfirmation, setWorktreeDeleteConfirmation] = useState(null)
+    const [batchDeleteConfirmations, setBatchDeleteConfirmations] = useState([])
     const [batchDeleteBusy, setBatchDeleteBusy] = useState(false)
     const [batchDeleteError, setBatchDeleteError] = useState('')
     const seenFinishedJobs = useRef(new Set())
@@ -1522,7 +1567,7 @@ export function createGitTree(React, glass, request, Choice) {
     const [worktreeForm, setWorktreeForm] = useState({
       mode: 'branch', path: '', branch: '', base: data.main || '',
       start: data.main || data.head?.branch || 'HEAD', source: data.main || '', strategy: 'auto',
-      remote: 'origin', force: false,
+      remote: 'origin',
     })
     const [integrateOpen, setIntegrateOpen] = useState(false)
     const [integrateSelected, setIntegrateSelected] = useState([])
@@ -2167,8 +2212,10 @@ export function createGitTree(React, glass, request, Choice) {
         mode: 'branch', path: '', branch: '', base: data.main || '',
         start: branch || data.main || data.head?.branch || 'HEAD',
         source: data.main || '', strategy: 'auto',
-        remote: remotes.includes('origin') ? 'origin' : remotes[0] || 'origin', force: false,
+        remote: remotes.includes('origin') ? 'origin' : remotes[0] || 'origin',
       })
+      setWorktreeDeleteConfirmation(null)
+      setBatchDeleteConfirmations([])
       setActionError('')
       setWorktreeOpen(true)
     }
@@ -2177,7 +2224,9 @@ export function createGitTree(React, glass, request, Choice) {
       setWorktreeAction({kind, worktree})
       setBatchDeleteOpen(false)
       setBatchDeleteError('')
-      setWorktreeForm(old => ({...old, force: false,
+      setWorktreeDeleteConfirmation(null)
+      setBatchDeleteConfirmations([])
+      setWorktreeForm(old => ({
         source: worktree.base && worktree.base !== worktree.branch
           ? worktree.base : data.main || '', strategy: 'auto',
         remote: remotes.includes('origin') ? 'origin' : remotes[0] || 'origin'}))
@@ -3057,6 +3106,8 @@ export function createGitTree(React, glass, request, Choice) {
       setWorktreeSelected([])
       setBatchDeleteOpen(false)
       setBatchDeleteError('')
+      setBatchDeleteConfirmations([])
+      setWorktreeDeleteConfirmation(null)
     }, [repo])
 
     useEffect(() => {
@@ -3082,12 +3133,14 @@ export function createGitTree(React, glass, request, Choice) {
     }
 
     function toggleWorktreeSelected(targetPath, checked) {
+      setBatchDeleteConfirmations([])
       setWorktreeSelected(previous => checked
         ? (previous.includes(targetPath) ? previous : [...previous, targetPath])
         : previous.filter(item => item !== targetPath))
     }
 
     function toggleAllWorktrees(checked) {
+      setBatchDeleteConfirmations([])
       setWorktreeSelected(checked ? deletableWorktrees.map(item => item.path) : [])
     }
 
@@ -3096,7 +3149,8 @@ export function createGitTree(React, glass, request, Choice) {
       setWorktreeAction(null)
       setActionError('')
       setBatchDeleteError('')
-      setBatchDeleteForce(false)
+      setWorktreeDeleteConfirmation(null)
+      setBatchDeleteConfirmations([])
       setBatchDeleteOpen(true)
     }
 
@@ -3107,11 +3161,13 @@ export function createGitTree(React, glass, request, Choice) {
       setBatchDeleteError('')
       setActionError('')
       try {
+        const confirmations = worktreeBatchConfirmationTokens(batchDeleteConfirmations)
         const result = await request('/git/worktrees/delete/batch', 'POST', {
           repo,
           paths: selectedWorktrees.map(item => item.path),
-          force: batchDeleteForce,
+          confirmations,
         })
+        setBatchDeleteConfirmations([])
         const items = Array.isArray(result?.items) ? result.items : []
         const startedJobs = items
           .filter(item => item.ok && item.job?.job_id)
@@ -3135,6 +3191,12 @@ export function createGitTree(React, glass, request, Choice) {
         }
         if (!failures.length) setBatchDeleteOpen(false)
       } catch (problem) {
+          const confirmations = worktreeBatchDeleteConfirmations(problem)
+        if (confirmations.length) {
+          setBatchDeleteConfirmations(confirmations)
+          setBatchDeleteError('')
+          return
+        }
         setBatchDeleteError(problemText(problem))
       } finally {
         setBatchDeleteBusy(false)
@@ -3149,10 +3211,20 @@ export function createGitTree(React, glass, request, Choice) {
         setActionError('')
         try {
           const started = await request('/git/worktrees/delete/start', 'POST', {
-            repo, path: worktreeAction.worktree.path, force: worktreeForm.force,
+            repo,
+            path: worktreeAction.worktree.path,
+            confirmation_token: worktreeDeleteConfirmation?.token || '',
           })
+          setWorktreeDeleteConfirmation(null)
           setDeleteJobs(prev => [started, ...prev.filter(item => item.job_id !== started.job_id)])
         } catch (problem) {
+          const confirmation = parseWorktreeDeleteConfirmation(problem)
+          if (confirmation) {
+            setWorktreeDeleteConfirmation(confirmation)
+            setActionError('')
+            return
+          }
+          setWorktreeDeleteConfirmation(null)
           setActionError(problemText(problem))
         }
         return
@@ -4209,23 +4281,25 @@ export function createGitTree(React, glass, request, Choice) {
               `${item.dirty} 个未提交`),
             item.locked && h('span', {className: 'gt-worktree-tag danger'}, '已锁定'),
             h('small', {title: item.path}, item.path)))),
-        h('label', {className: 'git-force'},
-          h('input', {type: 'checkbox', checked: batchDeleteForce,
-            disabled: batchDeleteBusy,
-            onChange: event => setBatchDeleteForce(event.target.checked)}),
-          '强制删除有未提交改动的工作树'),
+        batchDeleteConfirmations.length > 0 && h('div', {className: 'gt-delete-confirm-scope'},
+          batchDeleteConfirmations.map(item => h('div', {key: item.path, className: 'gt-delete-confirm-item'},
+            h('strong', {title: item.path}, item.path),
+            h('p', null, item.confirmation?.message || item.error || '请确认删除范围。')))),
         h('p', {className: 'git-op-note'},
-          '移除所选工作树的目录和 Git 工作树登记，分支会保留。未勾选强制时，有未提交改动或已锁定的工作树会跳过并提示原因。'),
+          '移除所选工作树的目录和 Git 工作树登记，分支会保留。检测到未跟踪或忽略内容时会先列出范围与风险，确认一次后再清理；已跟踪未提交改动仍禁止删除。'),
         batchDeleteError && h('p', {className: 'git-error', role: 'alert'}, batchDeleteError),
         h('div', {className: 'gt-menu-actions'},
           btn('取消', () => {
             setBatchDeleteOpen(false)
             setBatchDeleteError('')
+            setBatchDeleteConfirmations([])
           }, {size: 'sm', disabled: batchDeleteBusy}),
           h(Button, {type: 'submit', size: 'sm', loading: batchDeleteBusy,
             variant: 'glass', destructive: true,
             disabled: batchDeleteBusy || !selectedWorktrees.length},
-          `确认删除 ${selectedWorktrees.length} 个工作树`))),
+          batchDeleteConfirmations.length
+            ? `确认清理并删除 ${selectedWorktrees.length} 个工作树`
+            : `确认删除 ${selectedWorktrees.length} 个工作树`))),
       worktreeAction
         ? h('form', {className: 'git-operation-form gt-worktree-confirm', onSubmit: submitWorktree},
           h('h3', null, worktreeAction.kind === 'sync' ? '同步上游'
@@ -4262,11 +4336,9 @@ export function createGitTree(React, glass, request, Choice) {
             const activeJob = findDeleteJobForPath(worktreeAction.worktree.path)
             const deleting = Boolean(activeJob && activeJob.status === 'running')
             return h(React.Fragment, null,
-              h('label', {className: 'git-force'},
-                h('input', {type: 'checkbox', checked: worktreeForm.force,
-                  disabled: actionBusy || deleting,
-                  onChange: event => setWorktreeForm({...worktreeForm, force: event.target.checked})}),
-                '强制删除有未提交改动的工作树'),
+              worktreeDeleteConfirmation && h('div', {className: 'gt-delete-confirm-scope'},
+                h('strong', null, '将一并清理以下内容'),
+                h('p', null, worktreeDeleteConfirmation.message || '请确认删除范围。')),
               deleting && h('p', {className: 'git-op-warning', role: 'status'},
                 activeJob.cancelable
                   ? `正在${activeJob.phase_label}… 尚未开始物理删除，可点击“取消”终止任务，或直接关闭弹窗在后台运行。`
@@ -4287,6 +4359,7 @@ export function createGitTree(React, glass, request, Choice) {
                   } else {
                     setWorktreeAction(null)
                     setActionError('')
+                    setWorktreeDeleteConfirmation(null)
                   }
                 },
                 {size: 'sm', disabled: cancelDisabled},
@@ -4299,7 +4372,8 @@ export function createGitTree(React, glass, request, Choice) {
                   || (worktreeAction.kind === 'sync-target' && !worktreeForm.source)},
                 worktreeAction.kind === 'sync' ? '确认同步'
                   : worktreeAction.kind === 'sync-target' ? '开始同步'
-                    : deleting ? `${activeJob.phase_label}…` : '删除工作树'))
+                    : deleting ? `${activeJob.phase_label}…`
+                      : worktreeDeleteConfirmation ? '确认清理并删除' : '删除工作树'))
           })())
         : h('form', {className: 'git-operation-form gt-worktree-create', onSubmit: submitWorktree},
           h('h3', null, '新建工作树'),

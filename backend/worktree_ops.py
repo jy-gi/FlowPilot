@@ -9,6 +9,7 @@ import errno
 import logging
 import os
 from pathlib import Path
+import secrets
 import shutil
 import threading
 import time
@@ -89,6 +90,31 @@ class WorktreeOpError(RuntimeError):
         self.state = state or {}
 
 
+class WorktreeConfirmationRequired(WorktreeOpError):
+    """Raised when ignored or untracked content needs one explicit confirmation."""
+
+    code = "worktree_delete_confirmation_required"
+
+    def __init__(
+        self,
+        message: str,
+        *,
+        confirmation: dict[str, Any],
+        state: dict[str, Any] | None = None,
+    ):
+        super().__init__(message, status_code=409, state=state)
+        self.confirmation = dict(confirmation)
+
+    def to_detail(self) -> dict[str, Any]:
+        return {
+            "code": self.code,
+            "message": str(self),
+            "requires_confirmation": True,
+            "confirmation": dict(self.confirmation),
+            "worktree_state": dict(self.state),
+        }
+
+
 @dataclass
 class WorktreeJob:
     job_id: str
@@ -98,6 +124,7 @@ class WorktreeJob:
     worktree_key: str
     branch: str = ""
     force: bool = False
+    confirmation_token: str = ""
     agent_id: str = ""
     status: str = "running"  # running | succeeded | failed | cancelled
     phase: str = "queued"
@@ -261,20 +288,7 @@ def _inspect_orphaned_dir_blockers(target: Path, base: Path | None = None) -> li
             if worktree_env.is_python_cache_path(rel) or worktree_env.is_shared_env_path(target, rel):
                 continue
             blockers.append(rel)
-            if len(blockers) >= worktree_env.REMOVAL_LIST_LIMIT + 1:
-                return blockers
     return blockers
-
-
-def _orphaned_dir_blocker_error(
-    blockers: list[str], state: dict[str, Any],
-) -> WorktreeOpError:
-    shown = blockers[:worktree_env.REMOVAL_LIST_LIMIT]
-    lines = ["检测到残留工作树目录（已不在 Git 登记中），但包含以下文件，未强制删除："]
-    lines.extend(f"- {item}" for item in shown)
-    if len(blockers) > worktree_env.REMOVAL_LIST_LIMIT:
-        lines.append("- 其余文件未列出")
-    return WorktreeOpError("\n".join(lines), status_code=409, state=state)
 
 
 def _directory_removal_error(exc: OSError, state: dict[str, Any]) -> str:
@@ -392,6 +406,156 @@ def _enter_physical_phase(job: WorktreeJob, phase: str) -> None:
     _log_job(job, "enter_physical")
 
 
+def _validate_removal_state(
+    state: dict[str, Any],
+    *,
+    expected_branch: str = "",
+    validate_state: Callable[[dict[str, Any]], None] | None = None,
+) -> None:
+    if state["is_main"]:
+        raise WorktreeOpError("不能删除主工作树。", status_code=409, state=state)
+    if state["locked"]:
+        raise WorktreeOpError("工作树已锁定，请先在 Git 中解锁后再删除。", status_code=409, state=state)
+    if state["branch"] in ("main", "master"):
+        raise WorktreeOpError("main/master 工作树受保护，不能删除。", status_code=409, state=state)
+    if expected_branch and state["git_registered"] and state["branch"] != expected_branch:
+        raise WorktreeOpError(
+            f"工作树当前分支为 {state['branch'] or '分离 HEAD'}，与预期分支 {expected_branch} 不一致，已停止清理。",
+            status_code=409,
+            state=state,
+        )
+    if validate_state is not None:
+        validate_state(state)
+
+
+def _require_removal_confirmation(
+    target: Path,
+    issues: dict[str, list[str]],
+    state: dict[str, Any],
+    confirmation_token: str,
+    *,
+    cancel_event: threading.Event | None = None,
+) -> bool:
+    if issues.get("uncommitted"):
+        raise WorktreeOpError(
+            worktree_env.format_removal_issues(issues),
+            status_code=409,
+            state=state,
+        )
+    if not (issues.get("untracked") or issues.get("ignored")):
+        return False
+    confirmation = worktree_env.removal_confirmation(
+        target,
+        issues,
+        cancel_event=cancel_event,
+    )
+    token = str(confirmation_token or "").strip()
+    if token and secrets.compare_digest(
+        token.encode("utf-8", "surrogatepass"),
+        str(confirmation["token"]).encode("ascii"),
+    ):
+        return True
+    raise WorktreeConfirmationRequired(
+        str(confirmation["message"]),
+        confirmation=confirmation,
+        state=state,
+    )
+
+
+def _inspect_delete_requirements(
+    base: Path,
+    target: Path,
+    state: dict[str, Any],
+    *,
+    confirmation_token: str = "",
+    require_clean_operation: bool = False,
+    cancel_event: threading.Event | None = None,
+) -> bool:
+    partial = state["partial_state"]
+    if partial in ("removed", "git_only"):
+        return False
+    if partial == "dir_only":
+        blockers = _inspect_orphaned_dir_blockers(target, base)
+        if not blockers:
+            return False
+        issues = {"uncommitted": [], "untracked": blockers, "ignored": []}
+        return _require_removal_confirmation(
+            target,
+            issues,
+            state,
+            confirmation_token,
+            cancel_event=cancel_event,
+        )
+    if require_clean_operation and git_tree._operation_blocker(target):
+        raise WorktreeOpError(
+            "无法确认工作树状态或有未完成的 Git 操作（如 merge/rebase/cherry-pick）。",
+            status_code=409,
+            state=state,
+        )
+    issues = worktree_env.inspect_removal(
+        target,
+        timeout=30,
+        cancel_event=cancel_event,
+    )
+    return _require_removal_confirmation(
+        target,
+        issues,
+        state,
+        confirmation_token,
+        cancel_event=cancel_event,
+    )
+
+
+def _tracked_worktree_paths(
+    target: Path,
+    *,
+    cancel_event: threading.Event | None = None,
+) -> set[str]:
+    try:
+        return set(worktree_env._git_paths(
+            target,
+            "ls-files",
+            "-z",
+            cancel_event=cancel_event,
+        ))
+    except worktree_env.WorktreeRemovalError:
+        return set()
+
+
+def preflight_worktree_delete(
+    *,
+    repo: str,
+    worktree_path: str,
+    confirmation_token: str = "",
+    expected_branch: str = "",
+    require_clean_operation: bool = False,
+    validate_state: Callable[[dict[str, Any]], None] | None = None,
+) -> dict[str, Any]:
+    """Validate a deletion before starting a job or prompting for confirmation."""
+    base = git_tree._repo(repo or None)
+    target = Path(str(worktree_path)).expanduser().resolve()
+    state = inspect_worktree_state(base, target)
+    _validate_removal_state(
+        state,
+        expected_branch=expected_branch,
+        validate_state=validate_state,
+    )
+    try:
+        confirmed = _inspect_delete_requirements(
+            base,
+            target,
+            state,
+            confirmation_token=confirmation_token,
+            require_clean_operation=require_clean_operation,
+        )
+    except worktree_env.WorktreeRemovalError as exc:
+        raise WorktreeOpError(str(exc), status_code=409, state=state) from exc
+    return {
+        "state": state,
+        "requires_confirmation": confirmed,
+    }
+
+
 def _run_removal_pipeline(
     job: WorktreeJob,
     *,
@@ -415,20 +579,11 @@ def _run_removal_pipeline(
             if not job.branch and state.get("branch"):
                 job.branch = str(state["branch"])
 
-        if state["is_main"]:
-            raise WorktreeOpError("不能删除主工作树。", status_code=409, state=state)
-        if state["locked"]:
-            raise WorktreeOpError("工作树已锁定，请先在 Git 中解锁后再删除。", status_code=409, state=state)
-        if state["branch"] in ("main", "master"):
-            raise WorktreeOpError("main/master 工作树受保护，不能删除。", status_code=409, state=state)
-        if expected_branch and state["git_registered"] and state["branch"] != expected_branch:
-            raise WorktreeOpError(
-                f"工作树当前分支为 {state['branch'] or '分离 HEAD'}，与预期分支 {expected_branch} 不一致，已停止清理。",
-                status_code=409,
-                state=state,
-            )
-        if validate_state is not None:
-            validate_state(state)
+        _validate_removal_state(
+            state,
+            expected_branch=expected_branch,
+            validate_state=validate_state,
+        )
 
         partial = state["partial_state"]
         if partial == "removed":
@@ -463,10 +618,13 @@ def _run_removal_pipeline(
 
         if partial == "dir_only":
             # Git registration already gone, orphaned directory remains.
-            if not job.force:
-                blockers = _inspect_orphaned_dir_blockers(target, base)
-                if blockers:
-                    raise _orphaned_dir_blocker_error(blockers, state)
+            _inspect_delete_requirements(
+                base,
+                target,
+                state,
+                confirmation_token=job.confirmation_token,
+                cancel_event=job.cancel_event,
+            )
             _enter_physical_phase(job, "unlinking_env")
             worktree_env.unlink_shared_env_for_removal(target, base)
             _set_phase(job, "removing_worktree")
@@ -499,36 +657,28 @@ def _run_removal_pipeline(
             return payload
 
         # Normal active worktree path
-        if require_clean_operation and git_tree._operation_blocker(target):
-            raise WorktreeOpError(
-                "无法确认工作树状态或有未完成的 Git 操作（如 merge/rebase/cherry-pick）。",
-                status_code=409,
-                state=state,
-            )
-
-        if not job.force:
-            issues = worktree_env.inspect_removal(
-                target, timeout=30, cancel_event=job.cancel_event,
-            )
-            if worktree_env.has_removal_blockers(issues):
-                raise WorktreeOpError(
-                    worktree_env.format_removal_issues(issues),
-                    status_code=409,
-                    state=state,
-                )
+        allow_discard = _inspect_delete_requirements(
+            base,
+            target,
+            state,
+            confirmation_token=job.confirmation_token,
+            require_clean_operation=require_clean_operation,
+            cancel_event=job.cancel_event,
+        )
+        tracked_paths = _tracked_worktree_paths(
+            target,
+            cancel_event=job.cancel_event,
+        )
 
         # Point of no return: physical removal starts here; cancel is now disallowed.
-        if not job.force:
-            _enter_physical_phase(job, "cleaning_cache")
-            worktree_env.remove_python_caches(target)
-            _set_phase(job, "unlinking_env")
-        else:
-            _enter_physical_phase(job, "unlinking_env")
+        _enter_physical_phase(job, "cleaning_cache")
+        worktree_env.remove_python_caches(target)
+        _set_phase(job, "unlinking_env")
 
         worktree_env.unlink_shared_env_for_removal(target, base)
 
         _set_phase(job, "removing_worktree")
-        args = ["worktree", "remove"] + (["--force"] if job.force else []) + [str(target)]
+        args = ["worktree", "remove"] + (["--force"] if allow_discard else []) + [str(target)]
         with git_tree._repo_lock(git_tree._repo_key(base)):
             result = git_tree._run(base, args, check=False, timeout=120)
 
@@ -537,10 +687,24 @@ def _run_removal_pipeline(
             # Git 在 Windows 上可能已经移除工作树登记，却因权限或占用删除目录失败。
             _set_phase(job, "removing_worktree")
             try:
-                if not job.force:
-                    blockers = _inspect_orphaned_dir_blockers(target, base)
+                if not allow_discard:
+                    blockers = [
+                        item for item in _inspect_orphaned_dir_blockers(target, base)
+                        if item.rstrip("/") not in tracked_paths
+                    ]
                     if blockers:
-                        raise _orphaned_dir_blocker_error(blockers, after_state)
+                        issues = {
+                            "uncommitted": [],
+                            "untracked": blockers,
+                            "ignored": [],
+                        }
+                        allow_discard = _require_removal_confirmation(
+                            target,
+                            issues,
+                            after_state,
+                            job.confirmation_token,
+                            cancel_event=job.cancel_event,
+                        )
                 worktree_env.unlink_shared_env_for_removal(target, base)
                 _remove_dir_safely(target)
             except OSError as exc:
@@ -655,6 +819,7 @@ def _create_job(
     worktree_path: str,
     branch: str = "",
     force: bool = False,
+    confirmation_token: str = "",
     agent_id: str = "",
 ) -> WorktreeJob:
     target = Path(str(worktree_path)).expanduser().resolve()
@@ -677,6 +842,7 @@ def _create_job(
             worktree_key=key,
             branch=str(branch or ""),
             force=bool(force),
+            confirmation_token=str(confirmation_token or ""),
             agent_id=str(agent_id or ""),
         )
         _ACTIVE_BY_KEY[key] = job
@@ -692,6 +858,7 @@ def run_worktree_delete_sync(
     worktree_path: str,
     branch: str = "",
     force: bool = False,
+    confirmation_token: str = "",
     agent_id: str = "",
     expected_branch: str = "",
     require_clean_operation: bool = False,
@@ -705,6 +872,7 @@ def run_worktree_delete_sync(
         worktree_path=worktree_path,
         branch=branch,
         force=force,
+        confirmation_token=confirmation_token,
         agent_id=agent_id,
     )
     result = _run_removal_pipeline(
@@ -733,6 +901,7 @@ def start_worktree_delete_job(
     worktree_path: str,
     branch: str = "",
     force: bool = False,
+    confirmation_token: str = "",
     agent_id: str = "",
     expected_branch: str = "",
     require_clean_operation: bool = False,
@@ -747,6 +916,7 @@ def start_worktree_delete_job(
         worktree_path=worktree_path,
         branch=branch,
         force=force,
+        confirmation_token=confirmation_token,
         agent_id=agent_id,
     )
 

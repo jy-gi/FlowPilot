@@ -35,6 +35,8 @@ import {
   traceEventLabel,
   traceEventText,
   updateAgentArchived,
+  workspaceBatchCleanupPlan,
+  workspaceCleanupConfirmation,
 } from './dist/main-agents.js'
 import {fetchTimelinePages, mergeTimeline} from './dist/main-agent-timeline.js'
 import {
@@ -82,6 +84,65 @@ test('时间线完整重载也失败时只重试一次并保留原始错误', as
     /请求失败（500）/,
   )
   assert.deepEqual(cursors, ['old-cursor', ''])
+})
+
+test('主 Agent 工作树清理只把确认令牌响应识别为清理范围提示', () => {
+  const detail = {
+    code: 'worktree_delete_confirmation_required',
+    confirmation: {token: 'snapshot-a', message: '将清理 .trash/'},
+  }
+  assert.equal(workspaceCleanupConfirmation(detail), detail)
+  assert.equal(workspaceCleanupConfirmation({code: 'other'}), null)
+  assert.equal(workspaceCleanupConfirmation(null), null)
+})
+
+test('主 Agent 批量清理把确认范围与路径令牌合并成一次提示', () => {
+  const targets = [
+    {id: 'agent-a', worktree_path: 'D:/repo-a'},
+    {id: 'agent-b', worktree_path: 'D:/repo-b'},
+  ]
+  const preview = [
+    {
+      agent_id: 'agent-a',
+      worktree_path: 'D:/repo-a',
+      ok: true,
+      requires_confirmation: true,
+      confirmation: {token: 'token-a', message: '将清理 .trash/'},
+    },
+    {
+      agent_id: 'agent-b',
+      worktree_path: 'D:/repo-b',
+      ok: true,
+      requires_confirmation: false,
+    },
+  ]
+  const plan = workspaceBatchCleanupPlan(targets, preview)
+  assert.equal(plan.pending.length, 1)
+  assert.equal(plan.confirmLabel, '确认清理并删除')
+  assert.equal(plan.tokens['agent-a'], 'token-a')
+  assert.match(plan.message, /repo-a/)
+  assert.match(plan.message, /\.trash/)
+  assert.match(plan.message, /清理并删除/)
+
+  const clean = workspaceBatchCleanupPlan(targets, [])
+  assert.equal(clean.pending.length, 0)
+  assert.equal(clean.confirmLabel, '清除工作树')
+  assert.match(clean.message, /已跟踪但未提交的代码改动会被阻止/)
+
+  const blocked = workspaceBatchCleanupPlan(targets, [{
+    agent_id: 'agent-b',
+    worktree_path: 'D:/repo-b',
+    ok: false,
+    error: '已锁定',
+  }])
+  assert.match(blocked.message, /以下工作树当前不会清除/)
+  assert.match(blocked.message, /已锁定/)
+
+  const source = readFileSync(new URL('./dist/main-agents.js', import.meta.url), 'utf8')
+  assert.match(source, /dry_run:\s*true/)
+  assert.match(source, /confirmation_token:/)
+  assert.doesNotMatch(source, /删除全部本地内容（包括未提交改动/)
+  assert.match(source, /if \(!started\) \{\s*setCleaning\(false\)/)
 })
 
 test('主 Agent 时间线轮询会抑制重复错误并自动清除已恢复错误', () => {
