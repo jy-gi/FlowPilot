@@ -4068,7 +4068,7 @@ def _reconcile_main_agent_queue_state(
                 pass
         if changed:
             fresh = conn.execute(
-                "SELECT * FROM wb_main_agent WHERE id=?",
+                timeline.SESSION_WITH_REVISION + " WHERE id=?",
                 (agent["id"],),
             ).fetchone()
             if fresh:
@@ -7602,7 +7602,7 @@ def register(router: APIRouter, connect, database: str, wb_scheduler):
                 else ""
             )
             rows = conn.execute(
-                f"SELECT * FROM wb_main_agent{where} ORDER BY updated DESC, created DESC"
+                timeline.SESSION_WITH_REVISION + where + " ORDER BY updated DESC, created DESC"
             ).fetchall()
             rule_models = {
                 (row["kind"], row["executor_id"]): str(row["model"] or "").strip()

@@ -20,6 +20,7 @@ import {
   isCompletedConversation,
   isCompletedWorkspace,
   mergeAgentList,
+  mergeSelectedAgent,
   nextSelectionAfterListChange,
   orderAgentsForDisplay,
   orderMessagesChronologically,
@@ -307,6 +308,32 @@ test('协作工作台子 Agent 可进入主 Agent 子会话查看执行过程', 
   assert.match(source, /pendingTraceRef\.current = String\(taskId\)/)
   assert.match(collab, /parentAgent: node\.data\?\.parentAgent/)
   assert.match(collab, /进入子会话/)
+})
+
+test('列表与时间线乱序返回时使用较新的会话状态，保留消息和列表摘要', () => {
+  const queued = {id: 'a', state_revision: 1, status: 'queued', run_status: 'queued', queue_status: 'queued', last_message: {}}
+  const running = {id: 'a', state_revision: 2, status: 'running', run_status: 'starting', messages: []}
+  const selected = mergeSelectedAgent(queued, running)
+  assert.equal(activityOf(selected).label, '执行中')
+  assert.equal(runStatusOf(selected).label, '启动中')
+  assert.equal(selected.last_message, queued.last_message)
+  const retry = mergeSelectedAgent({...queued, state_revision: 3}, running)
+  assert.equal(activityOf(retry).label, '排队中')
+  assert.equal(retry.messages, running.messages)
+  assert.equal(activityOf(mergeSelectedAgent(queued, {...running, state_revision: 4, status: 'error', run_status: 'failed'})).busy, false)
+  const same = mergeSelectedAgent({...queued, queue_status: 'running'}, {id: 'a', state_revision: 1, status: 'queued'})
+  assert.equal(activityOf(same).key, 'running')
+})
+
+test('调度已启动或主会话已执行时清除滞后的排队提示', () => {
+  for (const agent of [
+    {status: 'queued', run_status: 'queued', queue_status: 'running'},
+    {status: 'running', run_status: 'waiting_tasks', queue_status: 'queued'},
+    {status: 'queued', run_status: 'running', queue_status: 'queued'},
+  ]) {
+    assert.equal(activityOf(agent).key, 'running')
+    assert.notEqual(runStatusOf(agent).label, '排队中')
+  }
 })
 
 test('左侧状态、输入区提示与队列状态保持一致', () => {

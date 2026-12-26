@@ -3,6 +3,24 @@ from time import perf_counter
 from test_main_agents import service, WORKBENCH
 
 
+def test_list_and_timeline_share_session_revision(tmp_path):
+    client, _ = service(tmp_path)
+    url = WORKBENCH + "/main-agents"
+    with client.app.state.connect() as conn:
+        conn.execute("""INSERT INTO wb_main_agent
+            (id,requirement_id,requirement_title,repo_root,branch,worktree_path,base_commit,
+             context_json,created,updated) VALUES('a','r','test',?,'main',?,'base','{}','','')""",
+            (str(tmp_path), str(tmp_path)))
+    first = client.get(url + "/a/timeline").json()
+    assert client.get(url).json()["items"][0]["state_revision"] == first["state_revision"]
+    with client.app.state.connect() as conn:
+        conn.execute("UPDATE wb_main_agent SET status='error', run_status='failed' WHERE id='a'")
+    delta = client.get(url + "/a/timeline", params={"cursor": first["cursor"]}).json()
+    assert delta["state_revision"] > first["state_revision"]
+    assert delta["status"] == "error"
+    assert client.get(url).json()["items"][0]["state_revision"] == delta["state_revision"]
+
+
 def test_long_timeline(tmp_path):
     client, _ = service(tmp_path)
     url = WORKBENCH + "/main-agents/a0/timeline"

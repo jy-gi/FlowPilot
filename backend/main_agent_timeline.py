@@ -6,6 +6,12 @@ from fastapi import HTTPException, Response
 import main_agent_outputs
 
 
+SESSION_WITH_REVISION = """
+    SELECT a.*, COALESCE((SELECT state FROM ma_revision WHERE agent_id=a.id), 0) AS state_revision
+    FROM wb_main_agent a
+"""
+
+
 def init_tables(conn):
     conn.executescript("""
         CREATE INDEX IF NOT EXISTS ma_message_cursor ON wb_main_agent_message(agent_id);
@@ -119,6 +125,7 @@ def read(conn, agent_id, cursor="", before=0, before_event=0, limit=40):
     if not cursor or state != revision or requirement != status:
         row = conn.execute("SELECT * FROM wb_main_agent WHERE id=?", (agent_id,)).fetchone()
         agent = agents._public_agent(row)
+        agent["state_revision"] = revision
         context = agent.pop("context_packet")
         if not cursor or context_version != context_revision:
             result["context_packet"] = {k: context[k] for k in ("requirement", "workspace") if k in context}
