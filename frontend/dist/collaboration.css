@@ -466,6 +466,13 @@
 .kanban-attachment-download svg,.kanban-attachment-remove svg{width:15px;height:15px}
 .kanban-attachment-remove:disabled{opacity:.45;cursor:not-allowed}
 .kanban-attachment-error{margin:0;color:#a12421;font-size:12px;line-height:1.5}
+.kanban-attachment-alert{display:flex;align-items:center;justify-content:space-between;gap:10px;flex-wrap:wrap}
+.kanban-attachment-refresh{
+  border:1px solid #b6c9e2;border-radius:999px;background:#fff;color:#2c5ca6;
+  padding:4px 11px;font:inherit;font-size:12px;font-weight:600;cursor:pointer;
+}
+.kanban-attachment-refresh:hover:not(:disabled){background:#edf4ff}
+.kanban-attachment-refresh:disabled{opacity:.5;cursor:not-allowed}
 .kanban-image-viewer-dialog{--lg-modal-width:min(1080px,96vw);--lg-glass:#f7fbfff7}
 .kanban-image-viewer-dialog .lg-modal-body{padding:12px 20px 14px;min-height:0}
 .kanban-image-viewer-dialog .lg-modal-footer{
@@ -474,7 +481,7 @@
 .kanban-viewer-download{
   display:inline-flex;align-items:center;gap:6px;height:34px;padding:0 13px;
   border:1px solid #b6c9e2;border-radius:999px;background:#fff;color:#2c5ca6;
-  text-decoration:none;font-size:12px;font-weight:600;
+  text-decoration:none;font:inherit;font-size:12px;font-weight:600;cursor:pointer;
 }
 .kanban-viewer-download:hover{background:#edf4ff}
 .kanban-viewer-download svg{width:15px;height:15px}

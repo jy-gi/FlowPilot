@@ -318,6 +318,42 @@ def manual(db, workspace, sid, action, *, takeover_oid="", version=None):
               previous_session=holder, previous_oid=action.oid)
 
 
+def release_orphan(db, workspace, action):
+    """Release an expired repo lock without requiring its owning session to exist."""
+    if not action.confirm or not action.reason.strip() or not action.actor.strip():
+        raise remote.LockError("请填写操作者和原因并二次确认。", 422)
+    sqlite_runtime.release_write_transaction(db, "释放失联仓库锁")
+    info = inspect(workspace)
+    if not info or info.get("oid") != action.oid:
+        raise remote.LockError("锁已变化，请刷新后重新确认。")
+    if not info.get("lost"):
+        raise remote.LockError("该仓库锁仍在有效期内，不能从仓库锁入口释放。")
+    holder = info.get("session_id") or ""
+    with mutex(holder or "repo-lock"):
+        current = inspect(workspace)
+        if not current or current.get("oid") != action.oid:
+            raise remote.LockError("锁已变化，请刷新后重新确认。")
+        if not current.get("lost"):
+            raise remote.LockError("该仓库锁仍在有效期内，不能从仓库锁入口释放。")
+        local = db.execute(
+            "SELECT * FROM wb_conflict_session WHERE id=?", (holder,),
+        ).fetchone() if holder else None
+        sqlite_runtime.release_write_transaction(db, "释放失联仓库锁")
+        remote.replace(workspace, action.oid, "")
+        if local and (
+                local["repo_lock_held"] or local["repo_lock_oid"]
+                or local["repo_lock_remote_version"]):
+            invalidate(
+                db, dict(local), "远端失联仓库锁已由仓库锁入口手动释放。",
+                clear=True, actor=action.actor,
+            )
+        audit(
+            db, holder or "repo-lock", "手动释放失联仓库锁",
+            int(current.get("version", 0)) + 1, action.reason, action.actor,
+            previous_session=holder, previous_oid=action.oid,
+        )
+
+
 class Lease:
     def __init__(self, connect, workspace, session, *, version=None):
         self.connect = connect
@@ -459,6 +495,12 @@ class Lease:
                             (sid, self.version),
                         )
                     if latest:
+                        if latest.get("lost"):
+                            raise remote.LockNotAcquired(
+                                "该仓库存在已失联的持锁会话："
+                                f"{_owner_text(latest)}。"
+                                "请在冲突合并页的「仓库锁」入口手动释放后重试。"
+                            ) from exc
                         raise remote.LockNotAcquired(
                             "该仓库已有冲突处理会话持锁："
                             f"{_owner_text(latest)}。请等待处理或合并阶段结束后重试。"
