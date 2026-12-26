@@ -234,9 +234,11 @@ def test_background_calibration_recovers_a_moved_worktree(tmp_path, monkeypatch)
     root = make_repository(tmp_path)
     worktree = add_worktree(root, tmp_path / "worktree-one", "feat/moved")
     with service(tmp_path) as client:
-        agent_id, _ = insert_agent(client, root, worktree, "feat/moved")
+        agent_id, requirement_id = insert_agent(client, root, worktree, "feat/moved")
         rows = active_rows(client)
         moved = tmp_path / "worktree-moved"
+        renamed_branch = "feat/moved-renamed"
+        git(worktree, "branch", "-m", "feat/moved", renamed_branch)
         worktree.rename(moved)
 
         monkeypatch.setattr(
@@ -246,18 +248,29 @@ def test_background_calibration_recovers_a_moved_worktree(tmp_path, monkeypatch)
         )
         stats, _ = main_agent_workspaces.calibrate_database(client.app.state.connect)
         assert stats["repositories"] == 1
+        assert stats["updated"] == 1
 
         with client.app.state.connect() as conn:
             stored = conn.execute(
-                "SELECT worktree_path, context_json FROM wb_main_agent WHERE id=?",
+                "SELECT branch, worktree_path, context_json FROM wb_main_agent WHERE id=?",
                 (agent_id,),
             ).fetchone()
+            requirement = conn.execute(
+                "SELECT branch, worktree FROM requirement WHERE id=?",
+                (requirement_id,),
+            ).fetchone()
         workspace = json.loads(stored["context_json"])["workspace"]
+        assert stored["branch"] == renamed_branch
         assert stored["worktree_path"] == str(moved.resolve())
+        assert workspace["branch"] == renamed_branch
         assert workspace["worktree_path"] == str(moved.resolve())
         assert workspace["exists"] is True
+        assert requirement["branch"] == renamed_branch
+        assert requirement["worktree"] == str(moved.resolve())
 
         response = client.get(f"{WORKBENCH}/main-agents")
     assert response.status_code == 200
-    assert response.json()["items"][0]["worktree_path"] == str(moved.resolve())
+    item = response.json()["items"][0]
+    assert item["branch"] == renamed_branch
+    assert item["worktree_path"] == str(moved.resolve())
     assert rows

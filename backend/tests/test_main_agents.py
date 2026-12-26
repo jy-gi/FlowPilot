@@ -15,6 +15,7 @@ import cli_agents
 import codex_main_agent
 import github_pr
 import key_store
+import main_agent_workspaces
 import main_agents
 import providers
 from main import create_app
@@ -165,15 +166,21 @@ def test_claim_packages_requirement_and_creates_waiting_session(tmp_path, monkey
         },
     ).json()
 
-    monkeypatch.setattr(
-        git_tree,
-        "claim_worktree",
-        lambda repo=None, branch="", path="", sync_main=False: {
+    progress_callbacks = []
+
+    def fake_claim_worktree(
+        repo=None, branch="", path="", sync_main=False, progress=None,
+    ):
+        progress_callbacks.append(progress)
+        assert callable(progress)
+        progress("正在创建测试 Worktree…")
+        return {
             "repo": str(root),
             "branch": branch,
             "path": str(worktree),
-        },
-    )
+        }
+
+    monkeypatch.setattr(git_tree, "claim_worktree", fake_claim_worktree)
     response = client.post(
         f"/api/kanban/{card['id']}/claim",
         json={"branch": branch, "path": str(worktree)},
@@ -183,6 +190,8 @@ def test_claim_packages_requirement_and_creates_waiting_session(tmp_path, monkey
     assert claimed["status"] == "doing"
     assert claimed["main_agent_id"]
     assert claimed["main_agent_status"] == "needs_selection"
+    assert len(progress_callbacks) == 1
+    assert callable(progress_callbacks[0])
 
     agent = client.get(f"{WORKBENCH}/main-agents/{claimed['main_agent_id']}").json()
     assert agent["status"] == "needs_selection"
@@ -2105,7 +2114,9 @@ def test_main_agent_syncs_renamed_branch_and_worktree_for_commit_and_pr(tmp_path
         conn.commit()
     (moved_worktree / "synced.txt").write_text("rename sync\n", encoding="utf-8")
 
-    refreshed = client.get(f"{WORKBENCH}/main-agents/{agent_id}")
+    refreshed = client.get(
+        f"{WORKBENCH}/main-agents/{agent_id}", params={"reconcile": "true"},
+    )
     assert refreshed.status_code == 200, refreshed.text
     agent = refreshed.json()
     assert agent["branch"] == renamed_branch
@@ -2148,6 +2159,22 @@ def test_main_agent_syncs_renamed_branch_and_worktree_for_commit_and_pr(tmp_path
 
     monkeypatch.setattr(main_agents.github_pr, "find_branch_pull", find_branch_pull)
     monkeypatch.setattr(main_agents.github_pr, "create_pull", create_pull)
+    monkeypatch.setattr(
+        main_agents,
+        "_run_draft_main_agent",
+        lambda *args, **kwargs: json.dumps(
+            {
+                "title": "feat(test): 同步改名后的工作区",
+                "background": "验证 PR 预览使用改名后的工作区绑定。",
+                "changes": ["同步分支与工作树绑定"],
+                "compatibility": ["无破坏性变更"],
+            },
+            ensure_ascii=False,
+        ),
+    )
+    preview = client.get(f"{WORKBENCH}/main-agents/{agent_id}/acceptance-preview")
+    assert preview.status_code == 200, preview.text
+    assert preview.json()["pr_head"] == renamed_branch
     accepted = client.post(
         f"{WORKBENCH}/main-agents/{agent_id}/accept",
         json={
@@ -2162,6 +2189,74 @@ def test_main_agent_syncs_renamed_branch_and_worktree_for_commit_and_pr(tmp_path
     assert created_pulls[0].head == renamed_branch
     assert created_pulls[0].push is True
     assert accepted.json()["requirement"]["pr_head"] == renamed_branch
+
+
+def test_main_agent_send_uses_calibrated_renamed_worktree(
+    tmp_path, monkeypatch
+):
+    client, _ = service(tmp_path)
+    root, worktree, branch = repo_with_worktree(tmp_path)
+    requirement_id = insert_claimed_requirement(client, root, worktree, branch)
+    agent = client.post(
+        f"{WORKBENCH}/main-agents/from-requirement/{requirement_id}"
+    ).json()
+    monkeypatch.setattr(
+        cli_agents,
+        "list_agents",
+        lambda conn=None, probe_versions=False, refresh_models=False: codex_cli_agents(),
+    )
+    assert client.put(
+        f"{WORKBENCH}/main-agent-rules/cli/codex",
+        json={"enabled": True, "source": "OpenAI", "main_mode": "code"},
+    ).status_code == 200
+    assert client.put(
+        f"{WORKBENCH}/main-agents/{agent['id']}/executor",
+        json={"kind": "cli", "executor_id": "codex", "model": ""},
+    ).status_code == 200
+
+    renamed_branch = "requirement/main-agent-send-sync"
+    moved_worktree = tmp_path / "moved-for-send"
+    git(worktree, "branch", "-m", branch, renamed_branch)
+    worktree.rename(moved_worktree)
+    with client.app.state.connect() as conn:
+        rows = conn.execute(
+            "SELECT * FROM wb_main_agent WHERE archived_at=''"
+        ).fetchall()
+    assert main_agent_workspaces.request_calibration(
+        client.app.state.connect, rows,
+    ) is True
+    assert main_agent_workspaces.wait_for_calibration(
+        client.app.state.connect, timeout=5,
+    )
+    seen = {}
+
+    def run_turn(**kwargs):
+        seen["worktree"] = kwargs["worktree"]
+        seen["mode"] = kwargs["mode"]
+        return {
+            "harness_type": "codex_app_server",
+            "external_session_id": "thread-send",
+            "external_turn_id": "turn-send",
+            "reply": "已使用最新工作树绑定。",
+        }
+
+    monkeypatch.setattr(codex_main_agent, "run_turn", run_turn)
+    sent = client.post(
+        f"{WORKBENCH}/main-agents/{agent['id']}/messages",
+        json={"content": "使用改名后的工作树"},
+    )
+    assert sent.status_code == 202, sent.text
+    detail = wait_for_main_agent(client, agent["id"])
+    assert seen["worktree"] == str(moved_worktree.resolve())
+    assert detail["branch"] == renamed_branch
+    assert detail["worktree_path"] == str(moved_worktree.resolve())
+    with client.app.state.connect() as conn:
+        requirement = conn.execute(
+            "SELECT branch, worktree FROM requirement WHERE id=?",
+            (requirement_id,),
+        ).fetchone()
+    assert requirement["branch"] == renamed_branch
+    assert requirement["worktree"] == str(moved_worktree.resolve())
 
 
 def codex_cli_agents():

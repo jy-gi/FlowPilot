@@ -860,6 +860,213 @@ def test_queue_terminal_failure_syncs_session_status(tmp_path, monkeypatch):
     assert "队列执行异常" in (session["last_error"] or "")
 
 
+def test_session_failure_never_precedes_queue_terminal_state(tmp_path, monkeypatch):
+    client, path = setup_session(tmp_path, monkeypatch)
+    connect = client.app.state.connect
+    notified = []
+    monkeypatch.setattr(
+        main_agents.desktop_notify,
+        "notify_main_agent_finished",
+        lambda *args, **kwargs: notified.append((args, kwargs)),
+    )
+    with connect() as conn:
+        conn.execute(
+            """
+            CREATE TRIGGER assert_queue_terminal_before_session_failure
+            BEFORE UPDATE OF status, run_status ON wb_main_agent
+            WHEN NEW.status='error' AND NEW.run_status='failed'
+                 AND OLD.status IN ('queued','running')
+            BEGIN
+                SELECT CASE
+                    WHEN (
+                        SELECT status FROM wb_queue WHERE id=NEW.queue_id
+                    ) IN (
+                        'completed','failed','timeout','cancelled','stopped_dispatch',
+                        'interrupted','uncertain','cancel_uncertain'
+                    )
+                    THEN NULL
+                    ELSE RAISE(ABORT, 'session failed before queue terminal state')
+                END;
+            END;
+            """
+        )
+        conn.commit()
+
+    def crash(*args, **kwargs):
+        raise RuntimeError("队列执行异常")
+
+    monkeypatch.setattr(main_agent_followups, "take_next", crash)
+    response = client.post(path + "/messages", json={"content": "触发失败"})
+    assert response.status_code == 202, response.text
+    queue_id = response.json()["queue_id"]
+    deadline = monotonic() + 5
+    session = queue = None
+    while monotonic() < deadline:
+        with connect() as conn:
+            session = conn.execute(
+                "SELECT status, run_status, last_error FROM wb_main_agent WHERE id='agent'"
+            ).fetchone()
+            queue = conn.execute(
+                "SELECT status, error FROM wb_queue WHERE id=?", (queue_id,)
+            ).fetchone()
+        if session["status"] == "error":
+            break
+        sleep(0.02)
+    assert session["status"] == "error"
+    assert session["run_status"] == "failed"
+    assert queue["status"] == "failed"
+    assert "队列执行异常" in (session["last_error"] or "")
+
+    deadline = monotonic() + 2
+    while monotonic() < deadline and not notified:
+        sleep(0.02)
+    assert len(notified) == 1
+    for _ in range(3):
+        assert client.get(path).status_code == 200
+    with connect() as conn:
+        rows = conn.execute(
+            "SELECT metadata FROM wb_main_agent_message "
+            "WHERE agent_id='agent' AND role='system'",
+        ).fetchall()
+        system_count = len(rows)
+        events = [
+            json.loads(row["metadata"] or "{}").get("event")
+            for row in rows
+        ]
+        applied, inserted, _ = main_agents._apply_queue_terminal_state(
+            conn, "agent", queue_id, "failed", "重复回调", preserve_pending=False,
+        )
+        conn.commit()
+    assert system_count == 2
+    assert events.count("run_error") == 1
+    assert events.count("followup_cancelled") == 1
+    assert applied is False and inserted is False
+    assert len(notified) == 1
+    assert client.get(path).status_code == 200
+    with connect() as conn:
+        assert conn.execute(
+            "SELECT COUNT(*) FROM wb_main_agent_message "
+            "WHERE agent_id='agent' AND role='system'",
+        ).fetchone()[0] == system_count
+
+
+def test_reconcile_cleans_pending_and_subtasks_for_orphaned_failed_session(
+    tmp_path, monkeypatch
+):
+    client, path = setup_session(tmp_path, monkeypatch)
+    connect = client.app.state.connect
+    _insert_subtask(connect, "task-orphan-failed", "running")
+    with connect() as conn:
+        conn.execute(
+            """
+            UPDATE wb_main_agent
+            SET status='error', run_status='failed', queue_id='q_orphan_running',
+                last_error='执行线程异常结束'
+            WHERE id='agent'
+            """
+        )
+        conn.execute(
+            """
+            INSERT INTO wb_queue(
+                id, kind, item_id, attempt_id, repository_id, exclusive_write,
+                status, wait_reason, lease, cancel_reliable, created, summary, error, request_id
+            ) VALUES(
+                'q_orphan_running', 'main_agent', 'agent', 'm', 'main-agent', 0,
+                'running', '', '', 1, '2026-12-26T00:00:00+00:00', '巡检修复', '', ''
+            )
+            """
+        )
+        conn.execute(
+            "INSERT INTO wb_main_agent_followup(id, agent_id, content, created) "
+            "VALUES('orphan-followup', 'agent', '应被清理', '2026-12-26T00:00:00+00:00')"
+        )
+        conn.commit()
+
+    detail = client.get(path).json()
+    assert detail["status"] == "error"
+    assert detail["run_status"] == "failed"
+    assert detail["pending_messages"] == []
+    assert any(
+        item["metadata"].get("event") == "followup_cancelled"
+        and item["content"] == "应被清理"
+        for item in detail["messages"]
+    )
+    with connect() as conn:
+        queue = conn.execute(
+            "SELECT status, error FROM wb_queue WHERE id='q_orphan_running'"
+        ).fetchone()
+        task = conn.execute(
+            "SELECT status, error FROM wb_main_agent_task WHERE id='task-orphan-failed'"
+        ).fetchone()
+    assert queue["status"] == "failed"
+    assert "执行线程异常结束" in queue["error"]
+    assert task["status"] in ("failed", "cancelled")
+    assert task["error"]
+
+
+def test_startup_converges_terminal_failed_queue_and_cleans_pending(
+    tmp_path, monkeypatch
+):
+    client, _ = setup_session(tmp_path, monkeypatch)
+    connect = client.app.state.connect
+    scheduler = client.app.state.workbench_scheduler
+    _insert_subtask(connect, "task-startup-pending", "running")
+    with connect() as conn:
+        conn.execute(
+            """
+            UPDATE wb_main_agent
+            SET status='running', run_status='running', queue_id='q_startup_failed'
+            WHERE id='agent'
+            """
+        )
+        conn.execute(
+            """
+            INSERT INTO wb_queue(
+                id, kind, item_id, attempt_id, repository_id, exclusive_write,
+                status, wait_reason, lease, cancel_reliable, created, summary, error, request_id
+            ) VALUES(
+                'q_startup_failed', 'main_agent', 'agent', 'm', 'main-agent', 0,
+                'failed', '', '', 1, '2026-12-26T00:00:00+00:00', '启动恢复',
+                '执行线程异常退出', ''
+            )
+            """
+        )
+        conn.execute(
+            "INSERT INTO wb_main_agent_followup(id, agent_id, content, created) "
+            "VALUES('startup-followup', 'agent', '启动后应清理', '2026-12-26T00:00:00+00:00')"
+        )
+        conn.commit()
+
+    main_agents.register(
+        APIRouter(), connect, str(tmp_path / "main-agents.sqlite3"), scheduler,
+    )
+    with connect() as conn:
+        session = conn.execute(
+            "SELECT status, run_status, last_error FROM wb_main_agent WHERE id='agent'"
+        ).fetchone()
+        pending = conn.execute(
+            "SELECT COUNT(*) FROM wb_main_agent_followup WHERE agent_id='agent'"
+        ).fetchone()[0]
+        task = conn.execute(
+            "SELECT status FROM wb_main_agent_task WHERE id='task-startup-pending'"
+        ).fetchone()
+        rows = conn.execute(
+            "SELECT metadata FROM wb_main_agent_message "
+            "WHERE agent_id='agent' AND role='system'"
+        ).fetchall()
+    events = [
+        json.loads(row["metadata"] or "{}").get("event")
+        for row in rows
+    ]
+    assert session["status"] == "error"
+    assert session["run_status"] == "failed"
+    assert "执行线程异常退出" in (session["last_error"] or "")
+    assert pending == 0
+    assert task["status"] == "cancelled"
+    assert events.count("run_error") == 1
+    assert events.count("followup_cancelled") == 1
+
+
 def test_queue_cancel_syncs_session_state(tmp_path, monkeypatch):
     client, path = setup_session(tmp_path, monkeypatch)
     scheduler = client.app.state.workbench_scheduler
