@@ -4331,3 +4331,32 @@ button.ma-subtask-event-main:focus-visible { outline: 2px solid rgba(37, 99, 235
     flex-basis: 100%;
   }
 }
+
+.ca-repo-lock-card {
+  margin: 12px 0;
+  padding: 12px;
+  border: 1px solid rgba(117, 145, 184, .22);
+  border-radius: 12px;
+  background: #f7fbff;
+  color: #2d506f;
+  font-size: 12px;
+}
+
+.ca-repo-lock-card.ca-warning {
+  border-color: #edc07b;
+  background: #fff8ec;
+  color: #79511c;
+}
+
+.ca-repo-lock-card p {
+  margin: 0 0 10px;
+  line-height: 1.65;
+}
+
+.ca-repo-lock-card input {
+  padding: 7px 9px;
+  border: 1px solid rgba(117, 145, 184, .34);
+  border-radius: 8px;
+  color: #173253;
+  font: inherit;
+}

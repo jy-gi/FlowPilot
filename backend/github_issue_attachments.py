@@ -4,6 +4,8 @@ from __future__ import annotations
 
 import re
 import sqlite3
+import threading
+from contextlib import contextmanager
 from pathlib import Path
 from urllib.parse import quote, unquote, urlsplit
 
@@ -22,6 +24,9 @@ RELEASE_BODY = "FlowPilot 自动同步的需求附件。"
 BLOCK_START = "<!-- flowpilot-attachments:start -->"
 BLOCK_END = "<!-- flowpilot-attachments:end -->"
 MAX_RELEASE_PAGES = 20
+
+_ATTACHMENT_LOCKS_GUARD = threading.Lock()
+_ATTACHMENT_LOCKS: dict[str, threading.RLock] = {}
 
 _BLOCK_RE = re.compile(
     r"\n*<!--\s*flowpilot-attachments:start\s*-->.*?"
@@ -59,6 +64,19 @@ _GITHUB_RELEASE_ASSET_S3_RE = re.compile(
 
 class InlineAttachmentError(ValueError):
     """Raised when a caller tries to delete an attachment owned by issue body."""
+
+
+@contextmanager
+def requirement_attachment_lock(requirement_id: str):
+    """Serialize remote and local attachment mutations for one requirement."""
+    key = str(requirement_id or "").strip()
+    if not key:
+        yield
+        return
+    with _ATTACHMENT_LOCKS_GUARD:
+        lock = _ATTACHMENT_LOCKS.setdefault(key, threading.RLock())
+    with lock:
+        yield
 
 
 def _escape_label(value: str) -> str:
@@ -448,6 +466,9 @@ class _GitHubReleaseAssets:
     def upload_asset(self, name: str, content: bytes, mime_type: str) -> dict:
         release = self._ensure_release(create=True)
         release_id = release["id"]
+        existing = self.find_asset_by_name(name, create=True)
+        if existing is not None:
+            return self._validated_existing_upload(existing, name, content)
         path = (
             f"https://uploads.github.com{self.path}/releases/{release_id}/assets"
         )
@@ -463,7 +484,7 @@ class _GitHubReleaseAssets:
             if error.status_code == 422:
                 existing = self.find_asset_by_name(name, create=True)
                 if existing is not None:
-                    return existing
+                    return self._validated_existing_upload(existing, name, content)
             raise
         if not isinstance(raw, dict) or not raw.get("id"):
             raise github_pr.GitHubError(
@@ -472,6 +493,33 @@ class _GitHubReleaseAssets:
         if self._assets is not None:
             self._assets[str(raw.get("name") or name)] = raw
         return raw
+
+    @staticmethod
+    def _validated_existing_upload(
+        asset: dict,
+        expected_name: str,
+        content: bytes,
+    ) -> dict:
+        actual_name = str(asset.get("name") or "")
+        if actual_name != expected_name:
+            raise github_pr.GitHubError(
+                "GitHub 已存在同名的不同附件，无法安全复用。",
+                409,
+                "attachment_conflict",
+            )
+        raw_size = asset.get("size")
+        if raw_size is not None:
+            try:
+                actual_size = int(raw_size)
+            except (TypeError, ValueError):
+                actual_size = -1
+            if actual_size != len(content):
+                raise github_pr.GitHubError(
+                    "GitHub 已存在同名的不同附件，无法安全复用。",
+                    409,
+                    "attachment_conflict",
+                )
+        return asset
 
     def delete_asset(self, asset_id: str) -> None:
         if not asset_id:
@@ -638,17 +686,67 @@ def _download_ref(
     raise ValueError("不支持的 GitHub 附件类型。")
 
 
-def sync_issue_attachments(
+def _record_indexes(
+    records: list[dict],
+) -> tuple[dict[str, dict], dict[str, dict]]:
+    by_name: dict[str, dict] = {}
+    by_url: dict[str, dict] = {}
+    for record in records:
+        name = str(record.get("remote_name") or "")
+        url = str(record.get("remote_url") or "")
+        if name:
+            by_name.setdefault(name, record)
+        if url:
+            by_url.setdefault(url, record)
+    return by_name, by_url
+
+
+def _record_for_ref(
+    records: list[dict],
+    ref: dict,
+    *,
+    issue_number: int = 0,
+) -> dict | None:
+    by_name, by_url = _record_indexes(records)
+    if ref.get("source") == "managed":
+        remote_name = str(ref.get("remote_name") or "")
+        if remote_name and remote_name in by_name:
+            return by_name[remote_name]
+        ref_url = str(ref.get("url") or "")
+        if ref_url and ref_url in by_url:
+            return by_url[ref_url]
+        if remote_name and issue_number > 0:
+            for record in records:
+                if (
+                    record.get("source") == "github-inline"
+                    or record.get("remote_kind") == "inline-image"
+                ):
+                    continue
+                record_id = str(record.get("id") or "")
+                safe_name = str(
+                    record.get("safe_name")
+                    or record.get("filename")
+                    or "attachment"
+                )
+                if (
+                    record_id
+                    and _asset_name(issue_number, record_id, safe_name) == remote_name
+                ):
+                    return record
+        return None
+    return by_url.get(str(ref.get("url") or ""))
+
+
+def _sync_issue_attachments_locked(
     conn: sqlite3.Connection,
     repo_path: str,
     card: dict,
     *,
-    remote: str = "upstream",
-    upload_pending: bool = False,
-    known_refs: list[dict] | None = None,
-    client=None,
+    remote: str,
+    upload_pending: bool,
+    known_refs: list[dict] | None,
+    client,
 ) -> dict:
-    """Reconcile local attachments with a GitHub issue's managed attachments."""
     summary = {
         "uploaded": 0,
         "downloaded": 0,
@@ -656,7 +754,7 @@ def sync_issue_attachments(
         "failed": 0,
         "errors": [],
     }
-    requirement_id, full_name, number, detail = _card_identity(
+    requirement_id, full_name, number, _ = _card_identity(
         conn, repo_path, card, remote,
     )
     if not requirement_id or not full_name or number <= 0:
@@ -665,15 +763,15 @@ def sync_issue_attachments(
     local_records = requirement_attachments.list_records_for_requirement(
         conn, requirement_id,
     )
-    refs: list[dict] | None
+    snapshot_refs: list[dict] | None
     if "attachment_refs" in card and isinstance(card.get("attachment_refs"), list):
-        refs = list(card["attachment_refs"])
+        snapshot_refs = list(card["attachment_refs"])
     elif known_refs is not None:
-        refs = list(known_refs)
+        snapshot_refs = list(known_refs)
     else:
-        refs = None
+        snapshot_refs = None
 
-    pending = [
+    pending_hint = [
         record for record in local_records
         if upload_pending
         and not record.get("remote_url")
@@ -685,40 +783,23 @@ def sync_issue_attachments(
         and record.get("sync_status") in {"pending", "error"}
         for record in local_records
     )
-    unresolved_refs = []
-    if refs:
-        by_name = {
-            str(record.get("remote_name") or ""): record
-            for record in local_records
-            if record.get("remote_name")
-        }
-        by_url = {
-            str(record.get("remote_url") or ""): record
-            for record in local_records
-            if record.get("remote_url")
-        }
-        for ref in refs:
-            existing = (
-                by_name.get(str(ref.get("remote_name") or ""))
-                if ref.get("source") == "managed"
-                else by_url.get(str(ref.get("url") or ""))
-            )
-            if existing is None or requirement_attachments.content_path(existing) is None:
-                unresolved_refs.append(ref)
-
+    unresolved_hint = []
+    for ref in snapshot_refs or []:
+        existing = _record_for_ref(local_records, ref, issue_number=number)
+        if existing is None or requirement_attachments.content_path(existing) is None:
+            unresolved_hint.append(ref)
+    stale_hint = (
+        _stale_remote_records(local_records, snapshot_refs)
+        if snapshot_refs is not None
+        else []
+    )
     needs_client = bool(
-        pending
-        or unresolved_refs
-        or (upload_pending and (refs is None or body_retry))
+        pending_hint
+        or unresolved_hint
+        or stale_hint
+        or (upload_pending and (snapshot_refs is None or body_retry))
     )
     if not needs_client:
-        if refs is not None:
-            summary["removed"] = _remove_stale_remote_records(
-                conn,
-                requirement_id,
-                local_records,
-                refs,
-            )
         return summary
 
     try:
@@ -727,53 +808,70 @@ def sync_issue_attachments(
         assets = _GitHubReleaseAssets(full_name, token, client=client)
     except (github_pr.GitHubError, ValueError) as error:
         message = str(error) or error.__class__.__name__
-        for record in pending:
+        for record in pending_hint:
             _mark_error(conn, requirement_id, str(record["id"]), message)
-        summary["failed"] += len(pending) or 1
+        summary["failed"] += len(pending_hint) or 1
         summary["errors"].append({"filename": "", "message": message})
+        sqlite_runtime.release_write_transaction(
+            conn,
+            "记录 GitHub 附件同步失败",
+        )
         return summary
 
-    patch_failed = False
     try:
-        remote_body: str | None = None
-        if refs is None and upload_pending:
-            try:
-                remote_body = assets.fetch_issue_body(number)
-                refs = extract_attachment_refs(remote_body, full_name)
-            except (github_pr.GitHubError, ValueError) as error:
-                message = str(error) or error.__class__.__name__
-                for record in pending:
-                    _mark_error(conn, requirement_id, str(record["id"]), message)
-                summary["failed"] += len(pending) or 1
-                summary["errors"].append({"filename": "", "message": message})
-                return summary
+        try:
+            remote_body = assets.fetch_issue_body(number)
+            refs = extract_attachment_refs(remote_body, full_name)
+        except (github_pr.GitHubError, ValueError) as error:
+            message = str(error) or error.__class__.__name__
+            for record in pending_hint:
+                _mark_error(conn, requirement_id, str(record["id"]), message)
+            summary["failed"] += len(pending_hint) or 1
+            summary["errors"].append({"filename": "", "message": message})
+            sqlite_runtime.release_write_transaction(
+                conn,
+                "记录 GitHub 附件同步失败",
+            )
+            return summary
 
-        # Download already-shared attachments before rewriting the body so a
-        # collaborator's newly uploaded files are never dropped.
-        if refs:
-            summary, local_records = _download_refs(
-                conn,
-                requirement_id,
-                full_name,
-                assets,
-                refs,
-                local_records,
-                summary,
-            )
-        if refs is not None:
-            summary["removed"] += _remove_stale_remote_records(
-                conn,
-                requirement_id,
-                local_records,
-                refs,
-            )
+        # The fetched body is the only snapshot authoritative enough to drive
+        # downloads, cleanup, and issue-body replacement under this lock.
+        summary, local_records = _download_refs(
+            conn,
+            requirement_id,
+            full_name,
+            assets,
+            refs,
+            local_records,
+            summary,
+            issue_number=number,
+        )
+        local_records = requirement_attachments.list_records_for_requirement(
+            conn, requirement_id,
+        )
+        summary["removed"] += _remove_stale_remote_records(
+            conn,
+            requirement_id,
+            local_records,
+            refs,
+            confirmed=True,
+        )
+        sqlite_runtime.release_write_transaction(
+            conn,
+            "清理过期 GitHub 附件",
+        )
+
+        uploaded_ids: list[str] = []
+        if upload_pending:
             local_records = requirement_attachments.list_records_for_requirement(
                 conn, requirement_id,
             )
-
-        uploaded_ids: list[str] = []
-        if pending:
-            for record in pending:
+            upload_records = [
+                record for record in local_records
+                if not record.get("remote_url")
+                and record.get("source") != "github-inline"
+            ]
+            for record in upload_records:
                 attachment_id = str(record.get("id") or "")
                 path = requirement_attachments.content_path(record)
                 if path is None:
@@ -784,6 +882,10 @@ def sync_issue_attachments(
                         "filename": str(record.get("filename") or ""),
                         "message": message,
                     })
+                    sqlite_runtime.release_write_transaction(
+                        conn,
+                        "记录 GitHub 附件上传状态",
+                    )
                     continue
                 try:
                     content = path.read_bytes()
@@ -798,7 +900,6 @@ def sync_issue_attachments(
                         str(record.get("mime_type") or "application/octet-stream"),
                     )
                     actual_name = str(asset.get("name") or asset_name)
-                    remote_url = _release_url(full_name, actual_name)
                     requirement_attachments.update_remote_state(
                         conn,
                         requirement_id,
@@ -808,7 +909,7 @@ def sync_issue_attachments(
                         remote_repo=full_name,
                         remote_id=str(asset.get("id") or ""),
                         remote_name=actual_name,
-                        remote_url=remote_url,
+                        remote_url=_release_url(full_name, actual_name),
                         sync_status="pending",
                         sync_error="",
                     )
@@ -822,11 +923,14 @@ def sync_issue_attachments(
                         "filename": str(record.get("filename") or ""),
                         "message": message,
                     })
+                sqlite_runtime.release_write_transaction(
+                    conn,
+                    "记录 GitHub 附件上传状态",
+                )
 
-        local_records = requirement_attachments.list_records_for_requirement(
-            conn, requirement_id,
-        )
-        if upload_pending:
+            local_records = requirement_attachments.list_records_for_requirement(
+                conn, requirement_id,
+            )
             local_names = [
                 str(record.get("remote_name") or "")
                 for record in local_records
@@ -835,24 +939,29 @@ def sync_issue_attachments(
             ]
             current_names = [
                 str(ref.get("remote_name") or "")
-                for ref in (refs or [])
+                for ref in refs
                 if ref.get("source") == "managed"
             ]
             if uploaded_ids or current_names != local_names:
-                patch_detail = (
-                    strip_managed_block(remote_body)
-                    if remote_body is not None
-                    else detail
+                sqlite_runtime.release_write_transaction(
+                    conn,
+                    "保存 GitHub 附件上传状态",
                 )
                 body = render_issue_body(
-                    patch_detail,
+                    strip_managed_block(remote_body),
                     local_records,
                     repo=full_name,
-                    extra_refs=refs or [],
+                    extra_refs=refs,
                 )
                 try:
-                    assets.patch_issue_body(number, body)
-                    refs = extract_attachment_refs(body, full_name)
+                    patched = assets.patch_issue_body(number, body)
+                    patched_body = (
+                        str(patched.get("body"))
+                        if isinstance(patched, dict)
+                        and isinstance(patched.get("body"), str)
+                        else body
+                    )
+                    refs = extract_attachment_refs(patched_body, full_name)
                     managed_names = {
                         str(ref.get("remote_name") or "")
                         for ref in refs
@@ -861,6 +970,7 @@ def sync_issue_attachments(
                     for record in local_records:
                         if (
                             record.get("remote_name") in managed_names
+                            and requirement_attachments.content_path(record) is not None
                             and (
                                 record.get("sync_status") != "synced"
                                 or record.get("sync_error")
@@ -879,21 +989,49 @@ def sync_issue_attachments(
                         _mark_error(conn, requirement_id, attachment_id, message)
                     summary["failed"] += max(1, len(uploaded_ids))
                     summary["errors"].append({"filename": "", "message": message})
-                    patch_failed = True
+                sqlite_runtime.release_write_transaction(
+                    conn,
+                    "记录 GitHub 附件同步完成",
+                )
 
-        if refs is not None and not patch_failed:
-            local_records = requirement_attachments.list_records_for_requirement(
-                conn, requirement_id,
-            )
-            summary["removed"] += _remove_stale_remote_records(
-                conn,
-                requirement_id,
-                local_records,
-                refs,
-            )
     finally:
         assets.close()
     return summary
+
+
+def sync_issue_attachments(
+    conn: sqlite3.Connection,
+    repo_path: str,
+    card: dict,
+    *,
+    remote: str = "upstream",
+    upload_pending: bool = False,
+    known_refs: list[dict] | None = None,
+    client=None,
+) -> dict:
+    """Reconcile local attachments with a GitHub issue's managed attachments."""
+    requirement_id, full_name, number, _ = _card_identity(
+        conn, repo_path, card, remote,
+    )
+    if not requirement_id or not full_name or number <= 0:
+        return {
+            "uploaded": 0,
+            "downloaded": 0,
+            "removed": 0,
+            "failed": 0,
+            "errors": [],
+        }
+    sqlite_runtime.release_write_transaction(conn, "同步 GitHub 需求附件")
+    with requirement_attachment_lock(requirement_id):
+        return _sync_issue_attachments_locked(
+            conn,
+            repo_path,
+            card,
+            remote=remote,
+            upload_pending=upload_pending,
+            known_refs=known_refs,
+            client=client,
+        )
 
 
 def _download_refs(
@@ -904,31 +1042,94 @@ def _download_refs(
     refs: list[dict],
     local_records: list[dict],
     summary: dict,
+    *,
+    issue_number: int,
 ) -> tuple[dict, list[dict]]:
-    by_name = {
-        str(record.get("remote_name") or ""): record
-        for record in local_records
-        if record.get("remote_name")
-    }
-    by_url = {
-        str(record.get("remote_url") or ""): record
-        for record in local_records
-        if record.get("remote_url")
-    }
     for ref in refs:
-        if ref.get("source") == "managed":
-            existing = by_name.get(str(ref.get("remote_name") or ""))
-        else:
-            existing = by_url.get(str(ref.get("url") or ""))
+        existing = _record_for_ref(
+            local_records,
+            ref,
+            issue_number=issue_number,
+        )
         if existing is not None and requirement_attachments.content_path(existing):
-            if existing.get("sync_status") != "synced" or existing.get("sync_error"):
-                requirement_attachments.update_remote_state(
-                    conn,
-                    requirement_id,
-                    str(existing["id"]),
-                    sync_status="synced",
-                    sync_error="",
-                )
+            try:
+                if ref.get("source") == "managed":
+                    remote_name = str(ref.get("remote_name") or "")
+                    remote_id = str(existing.get("remote_id") or "")
+                    if not remote_id or str(existing.get("remote_name") or "") != remote_name:
+                        asset = assets.find_asset_by_name(remote_name)
+                        if asset is None:
+                            raise github_pr.GitHubError(
+                                f"GitHub 附件「{ref.get('filename') or remote_name}」不存在。",
+                                404,
+                                "not_found",
+                            )
+                        asset_name = str(asset.get("name") or "")
+                        if asset_name != remote_name:
+                            raise github_pr.GitHubError(
+                                "GitHub 返回的附件名称与引用不一致。",
+                                502,
+                                "invalid_response",
+                            )
+                        raw_size = asset.get("size")
+                        if raw_size is not None:
+                            try:
+                                size_matches = int(raw_size) == int(
+                                    existing.get("size_bytes") or 0
+                                )
+                            except (TypeError, ValueError):
+                                size_matches = False
+                            if not size_matches:
+                                raise github_pr.GitHubError(
+                                    "GitHub 附件与本地附件内容大小不一致。",
+                                    409,
+                                    "attachment_conflict",
+                                )
+                        remote_id = str(asset.get("id") or "")
+                    requirement_attachments.update_remote_state(
+                        conn,
+                        requirement_id,
+                        str(existing["id"]),
+                        source="github",
+                        remote_kind="release-asset",
+                        remote_repo=full_name,
+                        remote_id=remote_id,
+                        remote_name=remote_name,
+                        remote_url=str(
+                            ref.get("url")
+                            or _release_url(full_name, remote_name)
+                        ),
+                        sync_status="synced",
+                        sync_error="",
+                    )
+                else:
+                    requirement_attachments.update_remote_state(
+                        conn,
+                        requirement_id,
+                        str(existing["id"]),
+                        source="github-inline",
+                        remote_kind="inline-image",
+                        remote_repo=full_name,
+                        remote_id="",
+                        remote_name="",
+                        remote_url=str(ref.get("url") or ""),
+                        sync_status="synced",
+                        sync_error="",
+                    )
+            except (github_pr.GitHubError, ValueError, OSError) as error:
+                message = str(error) or error.__class__.__name__
+                _mark_error(conn, requirement_id, str(existing["id"]), message)
+                summary["failed"] += 1
+                summary["errors"].append({
+                    "filename": str(
+                        ref.get("filename") or ref.get("remote_name") or ""
+                    ),
+                    "message": message,
+                })
+            sqlite_runtime.release_write_transaction(
+                conn,
+                "记录 GitHub 附件下载状态",
+            )
             continue
         try:
             downloaded = _download_ref(assets, ref)
@@ -956,32 +1157,71 @@ def _download_refs(
                 remote_id=downloaded["remote_id"],
                 remote_name=downloaded["remote_name"],
                 remote_url=downloaded["remote_url"],
+                attachment_id=str(existing["id"]) if existing is not None else None,
             )
+            local_records = [
+                record for record in local_records
+                if str(record.get("id") or "") != str(record["id"])
+            ] + [record]
             summary["downloaded"] += 1
-            if record.get("remote_name"):
-                by_name[str(record["remote_name"])] = record
-            if record.get("remote_url"):
-                by_url[str(record["remote_url"])] = record
         except (github_pr.GitHubError, ValueError, OSError) as error:
             message = str(error) or error.__class__.__name__
             if existing is not None:
                 _mark_error(conn, requirement_id, str(existing["id"]), message)
+            elif (
+                requirement_attachments.count_for_requirement(conn, requirement_id)
+                < requirement_attachments.MAX_ATTACHMENTS_PER_REQUIREMENT
+            ):
+                source = (
+                    "github"
+                    if ref.get("source") == "managed"
+                    else "github-inline"
+                )
+                remote_kind = (
+                    "release-asset"
+                    if ref.get("source") == "managed"
+                    else "inline-image"
+                )
+                placeholder = requirement_attachments.create_remote_placeholder(
+                    conn,
+                    requirement_id,
+                    filename=str(
+                        ref.get("filename") or ref.get("remote_name") or ""
+                    ),
+                    source=source,
+                    remote_kind=remote_kind,
+                    remote_repo=full_name,
+                    remote_name=(
+                        str(ref.get("remote_name") or "")
+                        if ref.get("source") == "managed"
+                        else ""
+                    ),
+                    remote_url=str(ref.get("url") or ""),
+                    sync_error=message,
+                    kind_hint=str(ref.get("kind") or "file"),
+                )
+                local_records = [
+                    record for record in local_records
+                    if str(record.get("id") or "") != str(placeholder["id"])
+                ] + [placeholder]
             summary["failed"] += 1
             summary["errors"].append({
                 "filename": str(ref.get("filename") or ref.get("remote_name") or ""),
                 "message": message,
             })
+        sqlite_runtime.release_write_transaction(
+            conn,
+            "记录 GitHub 附件下载状态",
+        )
     return summary, requirement_attachments.list_records_for_requirement(
         conn, requirement_id,
     )
 
 
-def _remove_stale_remote_records(
-    conn: sqlite3.Connection,
-    requirement_id: str,
+def _stale_remote_records(
     local_records: list[dict],
     refs: list[dict],
-) -> int:
+) -> list[dict]:
     keep_names = {
         str(ref.get("remote_name") or "")
         for ref in refs
@@ -992,14 +1232,14 @@ def _remove_stale_remote_records(
         for ref in refs
         if ref.get("source") == "inline"
     }
-    removed = 0
+    stale: list[dict] = []
     for record in local_records:
+        if str(record.get("sync_status") or "") != "synced":
+            continue
         source = str(record.get("source") or "")
         remote_kind = str(record.get("remote_kind") or "")
         remote_name = str(record.get("remote_name") or "")
         remote_url = str(record.get("remote_url") or "")
-        if str(record.get("sync_status") or "") in {"pending", "error"}:
-            continue
         if source == "github" and remote_kind == "release-asset":
             if not remote_name or remote_name in keep_names:
                 continue
@@ -1008,9 +1248,34 @@ def _remove_stale_remote_records(
                 continue
         else:
             continue
-        record_id = str(record.get("id") or "")
-        requirement_attachments.delete_record(conn, requirement_id, record_id)
-        requirement_attachments.remove_file(record)
+        stale.append(record)
+    return stale
+
+
+def _remove_stale_remote_records(
+    conn: sqlite3.Connection,
+    requirement_id: str,
+    local_records: list[dict],
+    refs: list[dict],
+    *,
+    confirmed: bool = False,
+) -> int:
+    if not confirmed:
+        return 0
+    removed = 0
+    for record in _stale_remote_records(local_records, refs):
+        deleted = requirement_attachments.delete_record(
+            conn,
+            requirement_id,
+            str(record.get("id") or ""),
+            expected_revision=int(record.get("revision") or 1),
+            expected_remote_name=str(record.get("remote_name") or ""),
+            expected_remote_url=str(record.get("remote_url") or ""),
+            expected_sync_status="synced",
+        )
+        if deleted is None:
+            continue
+        requirement_attachments.remove_file(deleted)
         removed += 1
     return removed
 
@@ -1039,27 +1304,35 @@ def delete_remote_attachment(
         raise ValueError("这条需求没有关联 GitHub Issue，无法删除远端附件。")
 
     sqlite_runtime.release_write_transaction(conn, "删除 GitHub 需求附件")
-    token = github_pr._read_connection(conn)
-    with _GitHubReleaseAssets(full_name, token, client=client) as assets:
-        current_body = assets.fetch_issue_body(number)
-        current_refs = extract_attachment_refs(current_body, full_name)
-        asset_id = str(record.get("remote_id") or "")
-        if not asset_id:
-            remote_name = str(record.get("remote_name") or "")
-            asset = assets.find_asset_by_name(remote_name) if remote_name else None
-            asset_id = str(asset.get("id") or "") if asset else ""
-        deleted_name = str(record.get("remote_name") or "")
-        extra_refs = [
-            ref for ref in current_refs
-            if ref.get("source") != "managed"
-            or str(ref.get("remote_name") or "") != deleted_name
-        ]
-        body = render_issue_body(
-            strip_managed_block(current_body),
-            [],
-            repo=full_name,
-            extra_refs=extra_refs,
+    with requirement_attachment_lock(requirement_id):
+        current_record = requirement_attachments.get_record(
+            conn,
+            requirement_id,
+            str(record.get("id") or ""),
         )
-        assets.patch_issue_body(number, body)
-        if asset_id:
-            assets.delete_asset(asset_id)
+        if current_record is not None:
+            record = current_record
+        token = github_pr._read_connection(conn)
+        with _GitHubReleaseAssets(full_name, token, client=client) as assets:
+            current_body = assets.fetch_issue_body(number)
+            current_refs = extract_attachment_refs(current_body, full_name)
+            asset_id = str(record.get("remote_id") or "")
+            if not asset_id:
+                remote_name = str(record.get("remote_name") or "")
+                asset = assets.find_asset_by_name(remote_name) if remote_name else None
+                asset_id = str(asset.get("id") or "") if asset else ""
+            deleted_name = str(record.get("remote_name") or "")
+            extra_refs = [
+                ref for ref in current_refs
+                if ref.get("source") != "managed"
+                or str(ref.get("remote_name") or "") != deleted_name
+            ]
+            body = render_issue_body(
+                strip_managed_block(current_body),
+                [],
+                repo=full_name,
+                extra_refs=extra_refs,
+            )
+            assets.patch_issue_body(number, body)
+            if asset_id:
+                assets.delete_asset(asset_id)
