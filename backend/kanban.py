@@ -7,10 +7,10 @@ import re
 import threading
 from datetime import datetime, timezone
 from typing import Annotated, Literal
+from urllib.parse import quote
 from uuid import uuid4
 
-from fastapi import APIRouter, File, Form, HTTPException, Query, Response, UploadFile
-from fastapi.responses import FileResponse
+from fastapi import APIRouter, File, Form, Header, HTTPException, Query, Response, UploadFile
 from pydantic import BaseModel, ConfigDict, Field, ValidationError
 
 import github_issues
@@ -1150,6 +1150,78 @@ def _raise_github(error):
     raise HTTPException(status, message) from None
 
 
+def _attachment_not_found(message: str = "附件不存在") -> HTTPException:
+    return HTTPException(
+        404,
+        detail={
+            "code": "attachment_not_found",
+            "message": message,
+        },
+    )
+
+
+def _attachment_updated_error(record: dict) -> HTTPException:
+    return HTTPException(
+        409,
+        detail={
+            "code": "attachment_updated",
+            "message": "附件已在其他位置更新，请刷新后再操作。",
+            "attachment": requirement_attachments.public_items([record])[0],
+        },
+    )
+
+
+def _attachment_revision_values(
+    revision: str | None,
+    header_revision: str | None,
+    if_match: str | None,
+) -> list[int]:
+    values: list[int] = []
+    sources = [
+        ("revision", revision),
+        ("X-Attachment-Revision", header_revision),
+        ("If-Match", if_match),
+    ]
+    for source, raw in sources:
+        if raw is None or not str(raw).strip():
+            continue
+        for token in str(raw).split(","):
+            text = token.strip()
+            if source == "If-Match" and text == "*":
+                continue
+            if text.startswith("W/"):
+                text = text[2:].strip()
+            if len(text) >= 2 and text[0] == '"' and text[-1] == '"':
+                text = text[1:-1]
+            try:
+                parsed = int(text)
+            except (TypeError, ValueError):
+                parsed = 0
+            if parsed < 1:
+                raise HTTPException(
+                    400,
+                    detail={
+                        "code": "invalid_attachment_revision",
+                        "message": "附件版本号无效。",
+                    },
+                )
+            values.append(parsed)
+    return values
+
+
+def _require_attachment_revision(
+    record: dict,
+    *,
+    revision: str | None,
+    header_revision: str | None,
+    if_match: str | None,
+) -> None:
+    current_revision = int(record.get("revision") or 1)
+    requested = _attachment_revision_values(revision, header_revision, if_match)
+    if requested and any(value != current_revision for value in requested):
+        raise _attachment_updated_error(record)
+
+
 def _insert_github_card(conn, card, repo, position=None):
     status = card["status"]
     position = _next_position(conn, status) if position is None else position
@@ -1333,6 +1405,10 @@ def sync_github_board(connect, repo="", *, require_github=True):
                 set_github_repo(conn, target, result["repository"].get("full_name"))
                 summary = save_github_cards(conn, target, result["issues"])
                 for card in result["issues"]:
+                    sqlite_runtime.release_write_transaction(
+                        conn,
+                        "准备同步 GitHub 需求附件",
+                    )
                     local_card = {**card, "project_repo": target}
                     try:
                         github_issue_attachments.sync_issue_attachments(
@@ -1349,6 +1425,11 @@ def sync_github_board(connect, repo="", *, require_github=True):
                         OSError,
                     ):
                         continue
+                    finally:
+                        sqlite_runtime.release_write_transaction(
+                            conn,
+                            "记录 GitHub 需求附件同步",
+                        )
         except (github_pr.GitHubError, git_tree.GitError) as error:
             _raise_github(error)
     info = result["repository"]
@@ -1489,27 +1570,37 @@ def register(app, connect):
         try:
             with connect() as conn:
                 card = _create_card_record(conn, body)
-                if prepared:
-                    stored = requirement_attachments.persist_validated(
+                with github_issue_attachments.requirement_attachment_lock(
+                    str(card["id"])
+                ):
+                    committed = False
+                    if prepared:
+                        stored = requirement_attachments.persist_validated(
+                            conn,
+                            card["id"],
+                            prepared,
+                        )
+                    card = dict(card)
+                    if stored:
+                        sqlite_runtime.release_write_transaction(
+                            conn,
+                            "保存新建需求附件",
+                        )
+                        committed = True
+                        _sync_card_github_attachments(
+                            conn,
+                            card,
+                            upload_pending=True,
+                            known_refs=[],
+                        )
+                    card["attachments"] = requirement_attachments.list_for_requirement(
                         conn,
                         card["id"],
-                        prepared,
                     )
-                card = dict(card)
-                if stored:
-                    _sync_card_github_attachments(
-                        conn,
-                        card,
-                        upload_pending=True,
-                        known_refs=[],
-                    )
-                card["attachments"] = requirement_attachments.list_for_requirement(
-                    conn,
-                    card["id"],
-                )
         except Exception:
-            for record in stored:
-                requirement_attachments.remove_file(record)
+            if not locals().get("committed", False):
+                for record in stored:
+                    requirement_attachments.remove_file(record)
             raise
         return card
 
@@ -1550,54 +1641,40 @@ def register(app, connect):
                 f"单次最多上传 {requirement_attachments.MAX_FILES_PER_UPLOAD} 个附件。",
             )
 
-        with connect() as conn:
-            row = conn.execute(
-                "SELECT id FROM requirement WHERE id=? AND deleted_at=''",
-                (item_id,),
-            ).fetchone()
-            if row is None:
-                raise HTTPException(404, "需求不存在")
-            current_count = requirement_attachments.count_for_requirement(conn, item_id)
-        if current_count + len(uploads) > requirement_attachments.MAX_ATTACHMENTS_PER_REQUIREMENT:
-            remaining = max(
-                0,
-                requirement_attachments.MAX_ATTACHMENTS_PER_REQUIREMENT - current_count,
-            )
-            raise HTTPException(
-                400,
-                f"每条需求最多保留 {requirement_attachments.MAX_ATTACHMENTS_PER_REQUIREMENT} 个附件，"
-                f"当前还可上传 {remaining} 个。",
-            )
-
         payloads = await _read_attachment_uploads(uploads)
 
         try:
-            with connect() as conn:
-                row = conn.execute(
-                    "SELECT * FROM requirement WHERE id=? AND deleted_at=''",
-                    (item_id,),
-                ).fetchone()
-                if row is None:
-                    raise HTTPException(404, "需求不存在")
-                saved_records = requirement_attachments.save_many_records(
-                    conn,
-                    item_id,
-                    payloads,
-                )
-                card = _row(row)
-                if saved_records:
-                    _sync_card_github_attachments(
+            with github_issue_attachments.requirement_attachment_lock(item_id):
+                with connect() as conn:
+                    row = conn.execute(
+                        "SELECT * FROM requirement WHERE id=? AND deleted_at=''",
+                        (item_id,),
+                    ).fetchone()
+                    if row is None:
+                        raise HTTPException(404, "需求不存在")
+                    saved_records = requirement_attachments.save_many_records(
                         conn,
-                        card,
-                        upload_pending=True,
+                        item_id,
+                        payloads,
                     )
-                refreshed = [
-                    requirement_attachments.get_record(conn, item_id, record["id"])
-                    for record in saved_records
-                ]
-                saved = requirement_attachments.public_items(
-                    [record for record in refreshed if record is not None]
-                )
+                    sqlite_runtime.release_write_transaction(
+                        conn,
+                        "保存需求附件",
+                    )
+                    card = _row(row)
+                    if saved_records:
+                        _sync_card_github_attachments(
+                            conn,
+                            card,
+                            upload_pending=True,
+                        )
+                    refreshed = [
+                        requirement_attachments.get_record(conn, item_id, record["id"])
+                        for record in saved_records
+                    ]
+                    saved = requirement_attachments.public_items(
+                        [record for record in refreshed if record is not None]
+                    )
         except requirement_attachments.AttachmentTooLarge as exc:
             raise HTTPException(413, str(exc)) from None
         except ValueError as exc:
@@ -1614,70 +1691,154 @@ def register(app, connect):
         item_id: str,
         attachment_id: str,
         download: bool = Query(False),
+        revision: str | None = Query(default=None),
+        header_revision: str | None = Header(
+            default=None,
+            alias="X-Attachment-Revision",
+        ),
+        if_match: str | None = Header(default=None, alias="If-Match"),
     ):
-        with connect() as conn:
-            parent = conn.execute(
-                "SELECT id FROM requirement WHERE id=?",
-                (item_id,),
-            ).fetchone()
-            if parent is None:
-                raise HTTPException(404, "需求不存在")
-            record = requirement_attachments.get_record(conn, item_id, attachment_id)
-        if record is None:
-            raise HTTPException(404, "附件不存在")
-        path = requirement_attachments.content_path(record)
-        if path is None:
-            raise HTTPException(404, "附件文件不存在")
+        with github_issue_attachments.requirement_attachment_lock(item_id):
+            with connect() as conn:
+                parent = conn.execute(
+                    "SELECT id FROM requirement WHERE id=?",
+                    (item_id,),
+                ).fetchone()
+                if parent is None:
+                    raise HTTPException(404, "需求不存在")
+                record = requirement_attachments.get_record(
+                    conn,
+                    item_id,
+                    attachment_id,
+                )
+                if record is None:
+                    raise _attachment_not_found()
+                _require_attachment_revision(
+                    record,
+                    revision=revision,
+                    header_revision=header_revision,
+                    if_match=if_match,
+                )
+                path = requirement_attachments.content_path(record)
+                if path is None:
+                    raise _attachment_not_found("附件文件不存在")
+                try:
+                    content = path.read_bytes()
+                except OSError:
+                    raise _attachment_not_found("附件文件不存在") from None
         disposition = (
             "inline"
             if not download and record.get("kind") in requirement_attachments.INLINE_KINDS
             else "attachment"
         )
-        return FileResponse(
-            path=str(path),
+        filename = str(record.get("filename") or path.name)
+        ascii_filename = (
+            re.sub(r"[^A-Za-z0-9._ -]+", "_", filename).strip()
+            or "attachment"
+        )
+        content_disposition = (
+            f'{disposition}; filename="{ascii_filename}"; '
+            f"filename*=utf-8''{quote(filename, safe='')}"
+        )
+        return Response(
+            content=content,
             media_type=str(record.get("mime_type") or "application/octet-stream"),
-            filename=str(record.get("filename") or path.name),
-            content_disposition_type=disposition,
             headers={
                 "X-Content-Type-Options": "nosniff",
                 "Cache-Control": "private, max-age=300",
+                "Content-Disposition": content_disposition,
+                "ETag": f'"{int(record.get("revision") or 1)}"',
+                "X-Attachment-Revision": str(int(record.get("revision") or 1)),
             },
         )
 
     @router.delete("/{item_id}/attachments/{attachment_id}")
-    def delete_attachment(item_id: str, attachment_id: str):
-        with connect() as conn:
-            parent = conn.execute(
-                "SELECT * FROM requirement WHERE id=? AND deleted_at=''",
-                (item_id,),
-            ).fetchone()
-            if parent is None:
-                raise HTTPException(404, "需求不存在")
-            record = requirement_attachments.get_record(conn, item_id, attachment_id)
-            if record is None:
-                raise HTTPException(404, "附件不存在")
-            card = _row(parent)
-            if card.get("source") == "github":
-                repo = str(card.get("project_repo") or "").strip()
-                if not repo:
-                    repo = get_board_settings(conn)["repo"].strip()
-                if repo:
-                    try:
-                        github_issue_attachments.delete_remote_attachment(
+    def delete_attachment(
+        item_id: str,
+        attachment_id: str,
+        revision: str | None = Query(default=None),
+        header_revision: str | None = Header(
+            default=None,
+            alias="X-Attachment-Revision",
+        ),
+        if_match: str | None = Header(default=None, alias="If-Match"),
+    ):
+        already_deleted = False
+        removed_record: dict | None = None
+        with github_issue_attachments.requirement_attachment_lock(item_id):
+            with connect() as conn:
+                parent = conn.execute(
+                    "SELECT * FROM requirement WHERE id=? AND deleted_at=''",
+                    (item_id,),
+                ).fetchone()
+                if parent is None:
+                    raise HTTPException(404, "需求不存在")
+                record = requirement_attachments.get_record(
+                    conn,
+                    item_id,
+                    attachment_id,
+                )
+                if record is None:
+                    if requirement_attachments.get_record_by_id(
+                        conn,
+                        attachment_id,
+                    ) is not None:
+                        raise _attachment_not_found()
+                    already_deleted = True
+                else:
+                    _require_attachment_revision(
+                        record,
+                        revision=revision,
+                        header_revision=header_revision,
+                        if_match=if_match,
+                    )
+                    card = _row(parent)
+                    if card.get("source") == "github":
+                        repo = str(card.get("project_repo") or "").strip()
+                        if not repo:
+                            repo = get_board_settings(conn)["repo"].strip()
+                        if repo:
+                            try:
+                                github_issue_attachments.delete_remote_attachment(
+                                    conn,
+                                    repo,
+                                    card,
+                                    record,
+                                    remote=board_github_remote(conn, repo),
+                                )
+                            except github_issue_attachments.InlineAttachmentError as exc:
+                                raise HTTPException(409, str(exc)) from None
+                            except (github_pr.GitHubError, git_tree.GitError) as exc:
+                                _raise_github(exc)
+                            except ValueError as exc:
+                                raise HTTPException(409, str(exc)) from None
+                    removed_record = requirement_attachments.delete_record(
+                        conn,
+                        item_id,
+                        attachment_id,
+                        expected_revision=int(record.get("revision") or 1),
+                        expected_remote_name=str(record.get("remote_name") or ""),
+                        expected_remote_url=str(record.get("remote_url") or ""),
+                        expected_sync_status=str(record.get("sync_status") or ""),
+                    )
+                    if removed_record is None:
+                        current = requirement_attachments.get_record(
                             conn,
-                            repo,
-                            card,
-                            record,
-                            remote=board_github_remote(conn, repo),
+                            item_id,
+                            attachment_id,
                         )
-                    except github_issue_attachments.InlineAttachmentError as exc:
-                        raise HTTPException(409, str(exc)) from None
-                    except (github_pr.GitHubError, git_tree.GitError) as exc:
-                        _raise_github(exc)
-                    except ValueError as exc:
-                        raise HTTPException(409, str(exc)) from None
-            requirement_attachments.delete_record(conn, item_id, attachment_id)
-        requirement_attachments.remove_file(record)
+                        if current is None:
+                            already_deleted = True
+                        else:
+                            raise _attachment_updated_error(current)
+            if removed_record is not None:
+                requirement_attachments.remove_file(removed_record)
+        if already_deleted:
+            return {
+                "deleted": True,
+                "id": attachment_id,
+                "already_deleted": True,
+            }
         return {"deleted": True, "id": attachment_id}
 
     @router.get("/trash")
