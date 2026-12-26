@@ -3256,6 +3256,7 @@ def test_codex_main_agent_persists_image_events_and_workspace_image_views(
     from PIL import Image
 
     import attachments
+    import requirement_attachments
 
     client, _ = service(tmp_path)
     root, worktree, branch = repo_with_worktree(tmp_path)
@@ -3287,18 +3288,23 @@ def test_codex_main_agent_persists_image_events_and_workspace_image_views(
 
     att_dir = tmp_path / "attachments"
     monkeypatch.setattr(attachments, "_get_base_dir", lambda custom_base=None: att_dir)
+    req_att_dir = tmp_path / "requirement-attachments"
+    monkeypatch.setattr(requirement_attachments, "_get_base_dir", lambda: req_att_dir)
     screens = worktree / "screens"
     screens.mkdir()
     buf = io.BytesIO()
     Image.new("RGB", (16, 12), color=(65, 118, 230)).save(buf, format="PNG")
     png = buf.getvalue()
     (screens / "seen.png").write_bytes(png)
+    outside_image = tmp_path / "outside-existing.png"
+    outside_image.write_bytes(png)
     upload = client.post(
         f"{WORKBENCH}/main-agents/{agent['id']}/attachments",
         files={"file": ("screen.png", png, "image/png")},
     )
     assert upload.status_code == 201, upload.text
     attachment_id = upload.json()["attachment"]["id"]
+    attachment_path = att_dir / agent["id"] / attachment_id / "screen.png"
 
     calls = []
 
@@ -3321,6 +3327,27 @@ def test_codex_main_agent_persists_image_events_and_workspace_image_views(
             "type": "image_view",
             "item_id": "view-1",
             "path": "screens/seen.png",
+            "external_session_id": session_id,
+            "external_turn_id": turn_id,
+        })
+        emit({
+            "type": "image_view",
+            "item_id": "view-attachment",
+            "path": str(attachment_path),
+            "external_session_id": session_id,
+            "external_turn_id": turn_id,
+        })
+        emit({
+            "type": "image_view",
+            "item_id": "view-outside",
+            "path": str(outside_image),
+            "external_session_id": session_id,
+            "external_turn_id": turn_id,
+        })
+        emit({
+            "type": "image_view",
+            "item_id": "view-file-url",
+            "path": outside_image.as_uri(),
             "external_session_id": session_id,
             "external_turn_id": turn_id,
         })
@@ -3357,8 +3384,12 @@ def test_codex_main_agent_persists_image_events_and_workspace_image_views(
         item for item in detail["messages"]
         if item["metadata"].get("event") == "image_view"
     ]
-    assert len(view_messages) == 1
-    view = view_messages[0]
+    assert len(view_messages) == 4
+    views = {
+        item["metadata"].get("item_id"): item
+        for item in view_messages
+    }
+    view = views["view-1"]
     assert view["role"] == "tool"
     assert view["content"] == "查看图像：seen.png"
     assert view["metadata"]["item_id"] == "view-1"
@@ -3376,12 +3407,118 @@ def test_codex_main_agent_persists_image_events_and_workspace_image_views(
     assert preview.status_code == 200, preview.text
     assert preview.content == png
 
+    attachment_view = views["view-attachment"]
+    assert attachment_view["content"] == "查看图像：screen.png"
+    attachment_images = attachment_view["metadata"]["images"]
+    assert len(attachment_images) == 1
+    assert attachment_images[0]["attachment_id"] == attachment_id
+    assert attachment_images[0]["filename"] == "screen.png"
+    assert attachment_images[0]["mime"] == "image/png"
+    assert attachment_images[0]["url"] == (
+        f"/api/workbench/main-agents/{agent['id']}/attachments"
+        f"/{attachment_id}/content"
+    )
+    assert attachment_images[0]["previewable"] is True
+    attachment_preview = client.get(attachment_images[0]["url"])
+    assert attachment_preview.status_code == 200, attachment_preview.text
+    assert attachment_preview.content == png
+
+    outside_view = views["view-outside"]
+    outside_images = outside_view["metadata"]["images"]
+    assert len(outside_images) == 1
+    assert outside_images[0]["filename"] == "outside-existing.png"
+    assert outside_images[0]["mime"] == "image/png"
+    assert outside_images[0]["previewable"] is True
+    assert outside_images[0]["url"].startswith(
+        f"/api/workbench/main-agents/{agent['id']}/viewed-images?path="
+    )
+    outside_preview = client.get(outside_images[0]["url"])
+    assert outside_preview.status_code == 200, outside_preview.text
+    assert outside_preview.content == png
+
+    file_url_view = views["view-file-url"]
+    file_url_images = file_url_view["metadata"]["images"]
+    assert len(file_url_images) == 1
+    assert file_url_images[0]["filename"] == "outside-existing.png"
+    assert file_url_images[0]["previewable"] is True
+    assert file_url_images[0]["url"].startswith(
+        f"/api/workbench/main-agents/{agent['id']}/viewed-images?path="
+    )
+    file_url_preview = client.get(file_url_images[0]["url"])
+    assert file_url_preview.status_code == 200, file_url_preview.text
+    assert file_url_preview.content == png
+
+    unrecorded_image = tmp_path / "unrecorded.png"
+    unrecorded_image.write_bytes(png)
+    unrecorded_preview = client.get(
+        f"{WORKBENCH}/main-agents/{agent['id']}/viewed-images",
+        params={"path": str(unrecorded_image)},
+    )
+    assert unrecorded_preview.status_code == 404
+
     outside_entries = main_agents._image_view_entries(
         {"path": str(tmp_path / "outside.png")},
         {"id": agent["id"], "worktree_path": str(worktree)},
     )
     assert len(outside_entries) == 1
     assert "url" not in outside_entries[0]
+    assert outside_entries[0]["previewable"] is False
+
+    with client.app.state.connect() as conn:
+        requirement_record = requirement_attachments.save_many_records(
+            conn,
+            requirement_id,
+            [("requirement.png", png)],
+        )[0]
+        conn.commit()
+        requirement_entries = main_agents._image_view_entries(
+            {"path": str(requirement_record["storage_path"])},
+            {
+                "id": agent["id"],
+                "worktree_path": str(worktree),
+                "requirement_id": requirement_id,
+            },
+            conn=conn,
+        )
+    assert len(requirement_entries) == 1
+    assert requirement_entries[0]["attachment_id"] == requirement_record["id"]
+    assert requirement_entries[0]["url"] == (
+        f"/api/kanban/{requirement_id}/attachments/{requirement_record['id']}/content"
+    )
+    assert requirement_entries[0]["previewable"] is True
+    requirement_preview = client.get(requirement_entries[0]["url"])
+    assert requirement_preview.status_code == 200, requirement_preview.text
+    assert requirement_preview.content == png
+
+    with client.app.state.connect() as conn:
+        legacy_row = conn.execute(
+            "SELECT id, metadata FROM wb_main_agent_message WHERE agent_id=? AND metadata LIKE ?",
+            (agent["id"], '%"item_id": "view-attachment"%'),
+        ).fetchone()
+        assert legacy_row is not None
+        legacy_metadata = json.loads(legacy_row["metadata"] or "{}")
+        legacy_metadata["images"] = [{
+            "path": str(attachment_path),
+            "filename": "screen.png",
+            "mime": "image/png",
+        }]
+        conn.execute(
+            "UPDATE wb_main_agent_message SET metadata=? WHERE id=?",
+            (json.dumps(legacy_metadata, ensure_ascii=False), legacy_row["id"]),
+        )
+        conn.commit()
+    timeline = client.get(
+        f"{WORKBENCH}/main-agents/{agent['id']}/timeline",
+        params={"limit": 100},
+    )
+    assert timeline.status_code == 200, timeline.text
+    hydrated_view = next(
+        item for item in timeline.json()["messages"]
+        if item["metadata"].get("item_id") == "view-attachment"
+    )
+    assert hydrated_view["metadata"]["images"][0]["attachment_id"] == attachment_id
+    assert hydrated_view["metadata"]["images"][0]["url"] == attachment_images[0]["url"]
+    assert hydrated_view["metadata"]["images"][0]["previewable"] is True
 
     image_events = [event for event in detail["events"] if event.get("kind") == "image"]
     assert len(image_events) == 1
@@ -3549,6 +3686,11 @@ def test_non_codex_cli_subtask_persists_commands_images_and_workspace_preview(
     assert images[0]["data"]["path"] == "screens/child.png"
     assert images[0]["data"]["filename"] == "child.png"
     assert images[0]["data"]["mime"] == "image/png"
+    assert images[0]["data"]["url"] == (
+        f"/api/workbench/main-agents/{agent['id']}/workspace-images"
+        "?path=screens%2Fchild.png"
+    )
+    assert images[0]["data"]["previewable"] is True
     assert "base64" not in json.dumps(events, ensure_ascii=False)
 
     preview = client.get(

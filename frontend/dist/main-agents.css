@@ -1425,7 +1425,9 @@
 .ma-child-link > span:first-child { overflow: hidden; white-space: nowrap; text-overflow: ellipsis; }
 .ma-page .ma-workspace[hidden] { display: none; }
 .ma-child-header, .ma-child-meta { display: flex; align-items: center; gap: 10px; flex-wrap: wrap; }
-.ma-child-header h2 { font-size: 17px; margin: 0; flex: 1 1 180px; overflow-wrap: anywhere; }
+.ma-child-heading { display: flex; align-items: center; gap: 6px 8px; flex: 1 1 260px; min-width: 0; flex-wrap: wrap; }
+.ma-child-header h2 { font-size: 17px; margin: 0; min-width: 0; max-width: 100%; overflow-wrap: anywhere; }
+.ma-child-header > .ma-status { flex: none; margin-left: auto; }
 .ma-child-meta { color: #526d95; font-size: 12px; padding-bottom: 12px; border-bottom: 1px solid #e3ecfa; overflow-wrap: anywhere; }
 .ma-child-meta strong { color: #2554a3; }
 .ma-child-thread .ma-messages > article { flex-shrink: 0; overflow-wrap: anywhere; }
@@ -3622,6 +3624,8 @@ button.ma-subtask-event-main { cursor: pointer; }
 .fp-shell .ma-agent-open {
   display: flex;
   flex-direction: column;
+  align-items: stretch;
+  justify-content: flex-start;
   gap: 6px;
   width: 100%;
   min-width: 0;
@@ -3632,6 +3636,7 @@ button.ma-subtask-event-main { cursor: pointer; }
   border-radius: 0;
   background: transparent;
   box-shadow: none;
+  text-align: left;
 }
 
 .fp-shell .ma-agent-open:hover:not(:disabled),

@@ -261,6 +261,11 @@ test('图片来自事件、metadata、消息附件和传入附件，并按稳定
             {attachment_id: 'att b', filename: 'b.png'},
             {path: 'docs/c d.png', filename: 'c d.png'},
             {path: '/tmp/abs.png', filename: 'abs.png'},
+          {
+            path: '/worktree/inside.png',
+            url: '/api/workbench/main-agents/agent%2Fone/workspace-images?path=inside.png',
+            filename: 'inside.png',
+          },
             {url: 'https://cdn.example/a.png?v=1', filename: 'duplicate-url.png'},
           ],
         },
@@ -324,9 +329,10 @@ test('图片来自事件、metadata、消息附件和传入附件，并按稳定
     images[2].url,
     '/api/workbench/main-agents/agent%2Fone/workspace-images?path=docs%2Fc%20d.png',
   )
+  assert.equal(images.some(image => image.path === '/tmp/abs.png'), false)
   assert.equal(
     images[3].url,
-    '/api/workbench/main-agents/agent%2Fone/workspace-images?path=%2Ftmp%2Fabs.png',
+    '/api/workbench/main-agents/agent%2Fone/workspace-images?path=inside.png',
   )
   assert.equal(
     images[4].url,
@@ -356,7 +362,10 @@ test('safeImageUrl 与 workspaceImageUrl 拒绝危险内容并编码路径', () 
     workspaceImageUrl('agent/with space', '目录/图片 1.png'),
     `/api/workbench/main-agents/agent%2Fwith%20space/workspace-images?path=${encodeURIComponent('目录/图片 1.png')}`,
   )
-  assert.equal(workspaceImageUrl('agent-1', '/tmp/a b.png'), '/api/workbench/main-agents/agent-1/workspace-images?path=%2Ftmp%2Fa%20b.png')
+  assert.equal(workspaceImageUrl('agent-1', '/tmp/a b.png'), '')
+  assert.equal(workspaceImageUrl('agent-1', 'C:\\temp\\a.png'), '')
+  assert.equal(workspaceImageUrl('agent-1', '../outside.png'), '')
+  assert.equal(workspaceImageUrl('agent-1', 'screens/a.png'), '/api/workbench/main-agents/agent-1/workspace-images?path=screens%2Fa.png')
   assert.equal(workspaceImageUrl('agent-1', 'data:image/png;base64,AAAA'), '')
   assert.equal(workspaceImageUrl('', 'a.png'), '')
 
@@ -371,6 +380,20 @@ test('safeImageUrl 与 workspaceImageUrl 拒绝危险内容并编码路径', () 
     attachments: [{kind: 'document', id: 'doc-1', filename: 'a.pdf'}],
   })
   assert.deepEqual(empty, [])
+
+  const unavailable = collectImages({
+    agentId: 'agent-1',
+    events: [
+      {
+        kind: 'image_view',
+        metadata: {
+          event: 'image_view',
+          images: [{path: 'C:\\temp\\outside.png', filename: 'outside.png', previewable: false}],
+        },
+      },
+    ],
+  })
+  assert.deepEqual(unavailable, [])
 })
 
 test('summarizeActivities 统一分类命令、图片、工具与其他活动', () => {

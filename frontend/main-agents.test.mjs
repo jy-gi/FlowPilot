@@ -136,8 +136,10 @@ test('子任务类型标签使用后端标题，并在缺失、未知和空白�
   const collab = readFileSync(new URL('./collab-flow/index.jsx', import.meta.url), 'utf8')
   assert.match(source, /function SubtaskStatusEvent[\s\S]*?className: 'ma-subtask-type'/)
   assert.match(source, /className: 'ma-child-header'[\s\S]*?className: 'ma-subtask-type'/)
+  assert.match(source, /className: 'ma-child-heading'[\s\S]*?h\('h2'[\s\S]*?className: 'ma-subtask-type'/)
   assert.match(source, /className: 'ma-child-link'[\s\S]*?className: 'ma-subtask-type'/)
   assert.match(css, /\.ma-subtask-type/)
+  assert.match(css, /\.ma-child-heading\s*\{[^}]*display:\s*flex/)
   assert.match(nodes, /subtaskTypeLabel\(task\)/)
   assert.match(nodes, /className="fw-type-pill" title=\{typeLabel\}>\{typeLabel\}/)
   assert.match(collab, /\['任务类型', subtaskTypeLabel\(item\)\]/)
@@ -150,6 +152,13 @@ test('子任务类型标签使用后端标题，并在缺失、未知和空白�
   assert.equal(overview.nodes[0].data.agent.context_packet.tasks[0].task_title, '代码调研')
   assert.equal(focused.nodes.find(node => node.type === 'subAgentNode').data.task.task_title, '代码调研')
   assert.equal(expanded.nodes.find(node => node.type === 'subAgentNode').data.task.task_type, 'code_research')
+})
+
+test('主 Agent 卡片保持拉伸布局并限制长分支文字宽度', () => {
+  const css = readFileSync(new URL('./dist/main-agents.css', import.meta.url), 'utf8')
+  assert.match(css, /\.fp-shell \.ma-agent-open\s*\{[^}]*display:\s*flex[^}]*flex-direction:\s*column[^}]*align-items:\s*stretch[^}]*justify-content:\s*flex-start/)
+  assert.match(css, /\.ma-agent-item-meta \.ma-agent-branch\s*\{[^}]*max-width:\s*100%[^}]*overflow:\s*hidden/)
+  assert.match(css, /\.ma-agent-item-meta \.ma-agent-executor\s*\{[^}]*min-width:\s*0[^}]*text-overflow:\s*ellipsis/)
 })
 
 test('子 Agent 会话同步工具调用与返回输出，并在进入后直接展示执行时间线', () => {
