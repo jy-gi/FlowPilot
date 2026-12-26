@@ -44,6 +44,27 @@ const TOPOLOGY_CACHE_TTL = 30_000
 const TOPOLOGY_CACHE = new Map()
 const LANE_WIDTH = 18
 const ROW_HEIGHT = 46
+
+export function createGitViewStore() {
+  let state = {
+    open: false,
+    anchor: {left: 16, top: 70, bottom: null, maxHeight: '720px'},
+  }
+  const listeners = new Set()
+  return {
+    get: () => state,
+    set: next => {
+      const resolved = typeof next === 'function' ? next(state) : next
+      if (!resolved || (resolved.open === state.open && resolved.anchor === state.anchor)) return
+      state = resolved
+      for (const listener of listeners) listener(state)
+    },
+    subscribe: listener => {
+      listeners.add(listener)
+      return () => { listeners.delete(listener) }
+    },
+  }
+}
 const SYNC_DIRECTION_ITEMS = [
   {value: 'both', label: '自动同步（推荐）'},
   {value: 'remote-to-local', label: '仅拉取远端更新'},
@@ -457,6 +478,56 @@ export function createGitTree(React, glass, request, Choice) {
       h('circle', {cx: 5, cy: 12, r: 1.65}), h('circle', {cx: 12, cy: 12, r: 1.65}), h('circle', {cx: 19, cy: 12, r: 1.65})),
   }
   const btn = (label, onClick, props = {}) => h(Button, {type: 'button', onClick, ...props}, label)
+
+  function useGitViewStore(store) {
+    const [state, setState] = useState(() => store.get())
+    useEffect(() => store.subscribe(setState), [store])
+    return state
+  }
+
+  function GitViewTrigger({store, label, adjusted, onToggle}) {
+    const state = useGitViewStore(store)
+    return btn(label, event => onToggle?.(event?.currentTarget), {
+      size: 'sm',
+      className: 'gt-view-trigger' + (adjusted ? ' gt-filter-on' : ''),
+      icon: icons.sliders,
+      'aria-expanded': state.open,
+      title: '统一设置关注分支、提交范围和拓扑精简',
+    })
+  }
+
+  function GitViewPanel({store, renderContent}) {
+    const state = useGitViewStore(store)
+    useEffect(() => {
+      if (!state.open) return undefined
+      function close(event) {
+        if (event.target.closest?.('.gt-view-panel, .gt-view-trigger')) return
+        store.set(current => ({...current, open: false}))
+      }
+      function key(event) {
+        if (event.key === 'Escape') store.set(current => ({...current, open: false}))
+      }
+      document.addEventListener('pointerdown', close)
+      document.addEventListener('keydown', key)
+      return () => {
+        document.removeEventListener('pointerdown', close)
+        document.removeEventListener('keydown', key)
+      }
+    }, [state.open, store])
+    if (!state.open) return null
+    const anchor = state.anchor
+    return h('div', {
+      className: 'gt-view-panel',
+      style: {
+        left: `${anchor.left}px`,
+        top: anchor.top == null ? undefined : `${anchor.top}px`,
+        bottom: anchor.bottom == null ? undefined : `${anchor.bottom}px`,
+        maxHeight: anchor.maxHeight,
+      },
+      role: 'dialog',
+      'aria-label': 'Git 树视图设置',
+    }, renderContent())
+  }
 
   function RefBadge({item, current}) {
     return h('span', {className: `git-ref ${item.group}${current ? ' current' : ''}`,
@@ -1547,11 +1618,9 @@ export function createGitTree(React, glass, request, Choice) {
     const [picked, setPicked] = useState(null)
     const [pickedTarget, setPickedTarget] = useState('')
     const [pushForce, setPushForce] = useState(false)
-    const [viewOpen, setViewOpen] = useState(false)
-    const viewPanelMotion = useAnimatedPresence(React, viewOpen, {mode: 'popover'})
-    const [viewAnchor, setViewAnchor] = useState({
-      left: 16, top: 70, bottom: null, maxHeight: '720px',
-    })
+    const viewStoreRef = useRef(null)
+    if (!viewStoreRef.current) viewStoreRef.current = createGitViewStore()
+    const viewStore = viewStoreRef.current
     const [foldMerged, setFoldMerged] = useState(readFoldMerged)
     const [collapseCommits, setCollapseCommits] = useState(
       () => readDisplayFlag(COLLAPSE_KEY, true))
@@ -1834,27 +1903,10 @@ export function createGitTree(React, glass, request, Choice) {
     }, [menu])
 
     useEffect(() => {
-      if (!viewOpen) return
-      function close(event) {
-        if (event.target.closest?.('.gt-view-panel, .gt-view-trigger')) return
-        setViewOpen(false)
-      }
-      function key(event) {
-        if (event.key === 'Escape') setViewOpen(false)
-      }
-      document.addEventListener('pointerdown', close)
-      document.addEventListener('keydown', key)
-      return () => {
-        document.removeEventListener('pointerdown', close)
-        document.removeEventListener('keydown', key)
-      }
-    }, [viewOpen])
-
-    useEffect(() => {
       if (active) return
       setMenu(null)
-      setViewOpen(false)
-    }, [active])
+      viewStore.set(current => ({...current, open: false}))
+    }, [active, viewStore])
 
     function toggleFocus(name, checked) {
       const next = new Set(focus)
@@ -1901,13 +1953,21 @@ export function createGitTree(React, glass, request, Choice) {
       const openAbove = spaceBelow < 360 && spaceAbove > spaceBelow
       const available = openAbove ? spaceAbove : spaceBelow
       const viewportCap = Math.min(520, Math.round(window.innerHeight * 0.68))
-      setViewAnchor({
+      const current = viewStore.get()
+      const nextAnchor = {
         left,
         top: openAbove ? null : rect.bottom + 8,
         bottom: openAbove ? window.innerHeight - rect.top + 8 : null,
         maxHeight: `${Math.max(180, Math.min(viewportCap, available))}px`,
+      }
+      viewStore.set({
+        open: !current.open,
+        anchor: current.open ? current.anchor : nextAnchor,
       })
-      setViewOpen(value => !value)
+    }
+
+    function closeView() {
+      viewStore.set(current => ({...current, open: false}))
     }
 
     function viewLabel() {
@@ -3317,6 +3377,85 @@ export function createGitTree(React, glass, request, Choice) {
         onPointerDown: event => event.stopPropagation()}, body)
     }
 
+    function renderViewPanelContent() {
+      return h(React.Fragment, null,
+        h('div', {className: 'gt-view-head'},
+          h('div', null, h('strong', null, 'Git 树视图'),
+            h('small', null, '统一控制分支范围、提交范围与拓扑精简')),
+          btn(null, closeView, {size: 'sm', icon: icons.close,
+            'aria-label': '关闭视图设置'})),
+        h('div', {className: 'gt-view-scroll'},
+          h('section', {className: 'gt-view-section'},
+            h('div', {className: 'gt-view-section-head'},
+              h('b', null, '关注分支'),
+              h('small', null, '勾选项始终保留；远端标签随关注项显示')),
+            h('div', {className: 'gt-view-presets'},
+              btn('单人开发', () => applyFocusPreset('solo'), {size: 'sm',
+                className: 'gt-view-preset' + (focusMode === 'solo' ? ' on' : ''),
+                title: '集成主线、HEAD、工作树、远端主线和跟踪分支'}),
+              btn('远端协作', () => applyFocusPreset('remote'), {size: 'sm',
+                className: 'gt-view-preset' + (focusMode === 'remote' ? ' on' : ''),
+                title: '在单人开发基础上显示全部远端分支'}),
+              btn('全部分支', () => applyFocusPreset('all'), {size: 'sm',
+                className: 'gt-view-preset' + (focusMode === 'all' ? ' on' : ''),
+                title: '不限制分支范围，并保留全部历史侧枝'})),
+            focusGroup('本地分支', localFocusRefs),
+            focusGroup('远端分支', remoteFocusRefs),
+            !focusRefs.length && h('p', {className: 'gt-focus-empty'},
+              '仓库里还没有可关注的分支。'),
+            data.filter?.missing?.length > 0 && h('p', {className: 'gt-view-warning'},
+              `已自动忽略 ${data.filter.missing.length} 个不存在的分支`)),
+          h('section', {className: 'gt-view-section'},
+            h('div', {className: 'gt-view-section-head'},
+              h('b', null, '提交范围'),
+              h('small', null, '在关注分支的祖先集合内选择')),
+            h(SegmentedControl, {className: 'gt-view-scope', 'aria-label': '提交范围',
+              items: [
+                {value: 'all', label: '全部提交'},
+                {value: 'unmerged', label: '仅未合并'},
+              ], value: scope, onValueChange: onScope}),
+            h('p', {className: 'gt-view-note'}, scope === 'unmerged'
+              ? '仅保留尚未并入集成分支的提交。'
+              : '显示当前关注范围能够到达的全部提交。')),
+          h('section', {className: 'gt-view-section'},
+            h('div', {className: 'gt-view-section-head'},
+              h('b', null, '拓扑精简'),
+              h('small', null, '只影响显示，不修改仓库')),
+            h('div', {className: 'gt-display-group'},
+              h('label', {className: 'gt-display-row' + (canFoldMerged ? '' : ' disabled')},
+                h('input', {type: 'checkbox', checked: activeFoldMerged,
+                  disabled: !canFoldMerged,
+                  onChange: event => {
+                    const value = event.target.checked
+                    setFoldMerged(value)
+                    rememberFoldMerged(value)
+                  }}),
+                h('span', null, h('b', null, '隐藏未关注的已合并侧枝'),
+                  h('small', null, focusMode === 'all'
+                    ? '“全部分支”模式保留全部历史侧枝'
+                    : scope === 'unmerged' ? '“仅未合并”范围已移除已合并侧枝'
+                      : foldableCount ? `已识别 ${foldableCount} 条可精简轨迹`
+                        : '当前没有可精简的已合并侧枝'))),
+              h('label', {className: 'gt-display-row'},
+                h('input', {type: 'checkbox', checked: collapseCommits,
+                  onChange: event => {
+                    const value = event.target.checked
+                    setCollapseCommits(value)
+                    rememberDisplayFlag(COLLAPSE_KEY, value)
+                  }}),
+                h('span', null, h('b', null, '折叠连续历史提交'),
+                  h('small', null, '把长直线上连续提交收成 +N')))))),
+        h('div', {className: 'gt-view-foot'},
+          h('span', null, focusMode === 'all'
+            ? '全部分支 · 保留全部历史侧枝'
+            : `${focusModeLabel} · 已关注 ${focus.length} / ${focusRefs.length}`),
+          h('div', {className: 'gt-view-foot-actions'},
+            viewAdjusted && btn('恢复默认', resetView, {size: 'sm',
+              className: 'gt-view-reset', title: '恢复单人开发、全部提交与默认精简'}),
+            h('small', null, focusMode === 'all'
+              ? '未限制分支范围' : `最多 ${FOCUS_LIMIT} 个`))))
+    }
+
     if (actionsRef) actionsRef.current = {
       openCommit,
       openFetch,
@@ -3336,7 +3475,7 @@ export function createGitTree(React, glass, request, Choice) {
       openLogs,
       copyHandoff,
       openView: anchor => openViewMenu(anchor),
-      closeView: () => setViewOpen(false),
+      closeView,
       conflictLabel,
       conflictActive: !!gitState?.in_progress,
       viewLabel: viewLabel(),
@@ -3345,6 +3484,46 @@ export function createGitTree(React, glass, request, Choice) {
 
     return h('div', {className: 'git-topology-view' + (active ? '' : ' is-background')},
       active && h(React.Fragment, null,
+        h('div', {className: 'gt-actionbar'},
+          btn('提交', openCommit, {size: 'sm'}),
+          btn('Fetch', openFetch, {size: 'sm'}),
+          btn('Push', () => openPush(), {size: 'sm'}),
+          btn('同步', () => openBranchSync(defaultSyncBranch(
+            localBranches, data.main || data.head?.branch || '',
+          )), {
+            size: 'sm',
+            title: '本地分支与远程分支自动同步，分叉时停止',
+          }),
+          forkReady && btn('Fork 同步',
+            () => onOpenForkSync?.(defaultSyncBranch(
+              localBranches, data.main || data.head?.branch || '',
+            )),
+            {
+              size: 'sm',
+              title: '将上游仓库同步到个人 Fork（upstream → origin），仅快进，不强推',
+            }),
+          forkReady && btn(mainSyncBusy ? '同步 main 中…' : '一键同步 main',
+            syncMainFromUpstream, {
+              size: 'sm',
+              disabled: mainSyncBusy,
+              title: '将 upstream/main 快进同步到 origin/main 与本地 main，不强推、不 reset',
+            }),
+          btn('工作树', () => openWorktrees(), {size: 'sm', icon: icons.folder}),
+          h('span', {className: 'gt-action-sep'}),
+          btn(conflictLabel, () => openConflicts(), {
+            size: 'sm',
+            className: gitState?.in_progress ? 'gt-alert' : '',
+          }),
+          btn('批量', openBatch, {size: 'sm'}),
+          btn('记录', openLogs, {size: 'sm'}),
+          btn('交接', copyHandoff, {size: 'sm'}),
+          h('span', {className: 'gt-action-sep'}),
+          h(GitViewTrigger, {
+            store: viewStore,
+            label: viewLabel(),
+            adjusted: viewAdjusted,
+            onToggle: openViewMenu,
+          })),
         !worktreeOpen && runningDeleteJobs.length > 0 && h('div', {
           className: 'gt-worktree-bg-banner',
           role: 'status',
@@ -3362,7 +3541,7 @@ export function createGitTree(React, glass, request, Choice) {
           onManage: openManager, onContext: setMenu,
           filtered: focus.length > 0 || scope === 'unmerged',
           foldMerged: activeFoldMerged, collapseCommits,
-          onCloseView: () => setViewOpen(false),
+          onCloseView: closeView,
           preview: integratePreview, previewBusy: integrateBusy,
           previewShared: integrateAllowShared, previewError: integrateError,
           onPreviewShared: () => setIntegrateAllowShared(value => !value),
@@ -3376,88 +3555,7 @@ export function createGitTree(React, glass, request, Choice) {
           onPause: pauseAgentResolution,
           githubPulls, onOpenGitHub, onSyncBranch: openBranchSync, onPush: openPush,
           originRepoName, forkReady, prNeedsUpstream, onOpenForkSync})),
-      viewPanelMotion.present && h('div', {ref: viewPanelMotion.ref, className: 'gt-view-panel',
-        style: {left: `${viewAnchor.left}px`,
-          top: viewAnchor.top == null ? undefined : `${viewAnchor.top}px`,
-          bottom: viewAnchor.bottom == null ? undefined : `${viewAnchor.bottom}px`,
-          maxHeight: viewAnchor.maxHeight,
-          ...(viewPanelMotion.exiting ? {pointerEvents: 'none'} : null)},
-        role: 'dialog', 'aria-label': 'Git 树视图设置'},
-      h('div', {className: 'gt-view-head'},
-        h('div', null, h('strong', null, 'Git 树视图'),
-          h('small', null, '统一控制分支范围、提交范围与拓扑精简')),
-        btn(null, () => setViewOpen(false), {size: 'sm', icon: icons.close,
-          'aria-label': '关闭视图设置'})),
-      h('div', {className: 'gt-view-scroll'},
-        h('section', {className: 'gt-view-section'},
-          h('div', {className: 'gt-view-section-head'},
-            h('b', null, '关注分支'),
-            h('small', null, '勾选项始终保留；远端标签随关注项显示')),
-          h('div', {className: 'gt-view-presets'},
-            btn('单人开发', () => applyFocusPreset('solo'), {size: 'sm',
-              className: 'gt-view-preset' + (focusMode === 'solo' ? ' on' : ''),
-              title: '集成主线、HEAD、工作树、远端主线和跟踪分支'}),
-            btn('远端协作', () => applyFocusPreset('remote'), {size: 'sm',
-              className: 'gt-view-preset' + (focusMode === 'remote' ? ' on' : ''),
-              title: '在单人开发基础上显示全部远端分支'}),
-            btn('全部分支', () => applyFocusPreset('all'), {size: 'sm',
-              className: 'gt-view-preset' + (focusMode === 'all' ? ' on' : ''),
-              title: '不限制分支范围，并保留全部历史侧枝'})),
-          focusGroup('本地分支', localFocusRefs),
-          focusGroup('远端分支', remoteFocusRefs),
-          !focusRefs.length && h('p', {className: 'gt-focus-empty'},
-            '仓库里还没有可关注的分支。'),
-          data.filter?.missing?.length > 0 && h('p', {className: 'gt-view-warning'},
-            `已自动忽略 ${data.filter.missing.length} 个不存在的分支`)),
-        h('section', {className: 'gt-view-section'},
-          h('div', {className: 'gt-view-section-head'},
-            h('b', null, '提交范围'),
-            h('small', null, '在关注分支的祖先集合内选择')),
-          h(SegmentedControl, {className: 'gt-view-scope', 'aria-label': '提交范围',
-            items: [
-              {value: 'all', label: '全部提交'},
-              {value: 'unmerged', label: '仅未合并'},
-            ], value: scope, onValueChange: onScope}),
-          h('p', {className: 'gt-view-note'}, scope === 'unmerged'
-            ? '仅保留尚未并入集成分支的提交。'
-            : '显示当前关注范围能够到达的全部提交。')),
-        h('section', {className: 'gt-view-section'},
-          h('div', {className: 'gt-view-section-head'},
-            h('b', null, '拓扑精简'),
-            h('small', null, '只影响显示，不修改仓库')),
-          h('div', {className: 'gt-display-group'},
-            h('label', {className: 'gt-display-row' + (canFoldMerged ? '' : ' disabled')},
-              h('input', {type: 'checkbox', checked: activeFoldMerged,
-                disabled: !canFoldMerged,
-                onChange: event => {
-                  const value = event.target.checked
-                  setFoldMerged(value)
-                  rememberFoldMerged(value)
-                }}),
-              h('span', null, h('b', null, '隐藏未关注的已合并侧枝'),
-                h('small', null, focusMode === 'all'
-                  ? '“全部分支”模式保留全部历史侧枝'
-                  : scope === 'unmerged' ? '“仅未合并”范围已移除已合并侧枝'
-                    : foldableCount ? `已识别 ${foldableCount} 条可精简轨迹`
-                      : '当前没有可精简的已合并侧枝'))),
-            h('label', {className: 'gt-display-row'},
-              h('input', {type: 'checkbox', checked: collapseCommits,
-                onChange: event => {
-                  const value = event.target.checked
-                  setCollapseCommits(value)
-                  rememberDisplayFlag(COLLAPSE_KEY, value)
-                }}),
-              h('span', null, h('b', null, '折叠连续历史提交'),
-                h('small', null, '把长直线上连续提交收成 +N')))))),
-      h('div', {className: 'gt-view-foot'},
-        h('span', null, focusMode === 'all'
-          ? '全部分支 · 保留全部历史侧枝'
-          : `${focusModeLabel} · 已关注 ${focus.length} / ${focusRefs.length}`),
-        h('div', {className: 'gt-view-foot-actions'},
-          viewAdjusted && btn('恢复默认', resetView, {size: 'sm',
-            className: 'gt-view-reset', title: '恢复单人开发、全部提交与默认精简'}),
-          h('small', null, focusMode === 'all'
-            ? '未限制分支范围' : `最多 ${FOCUS_LIMIT} 个`)))),
+      h(GitViewPanel, {store: viewStore, renderContent: renderViewPanelContent}),
       active && contextMenu(),
       h(Modal, {className: 'fp-dialog gt-dialog gt-conflict-dialog', open: conflictOpen,
         title: gitState?.in_progress ? `${gitState.label} · 冲突处理` : 'Git 操作状态',
@@ -4485,63 +4583,10 @@ export function createGitTree(React, glass, request, Choice) {
     const [githubRevision, setGithubRevision] = useState(0)
     const [githubIgnoreUpstream, setGithubIgnoreUpstream] = useState(false)
     const [upstreamUpdate, setUpstreamUpdate] = useState(null)
-    const [moreOpen, setMoreOpen] = useState(false)
-    const moreMenuMotion = useAnimatedPresence(React, moreOpen, {mode: 'popover'})
-    const [morePos, setMorePos] = useState({left: 0, top: 0, maxHeight: 360})
-    const moreTrigger = useRef(null)
-    const moreMenu = useRef(null)
     const actionsRef = useRef(null)
     const dataKey = useRef([path, integration].join('|'))
     const lastTopology = useRef(topo)
     const upstreamNotified = useRef('')
-
-    useEffect(() => {
-      if (!moreOpen) return undefined
-      const close = event => {
-        if (moreMenu.current?.contains(event.target) || moreTrigger.current?.contains(event.target)) return
-        setMoreOpen(false)
-      }
-      const key = event => {
-        if (event.key === 'Escape') {
-          setMoreOpen(false)
-          moreTrigger.current?.focus?.()
-        }
-      }
-      const reposition = () => setMoreOpen(false)
-      const frame = window.requestAnimationFrame(() => {
-        moreMenu.current?.querySelector('[role="menuitem"]:not([disabled])')?.focus()
-      })
-      document.addEventListener('pointerdown', close, true)
-      document.addEventListener('keydown', key)
-      window.addEventListener('resize', reposition)
-      return () => {
-        window.cancelAnimationFrame(frame)
-        document.removeEventListener('pointerdown', close, true)
-        document.removeEventListener('keydown', key)
-        window.removeEventListener('resize', reposition)
-      }
-    }, [moreOpen])
-
-    function openMore(event) {
-      const trigger = event.currentTarget
-      moreTrigger.current = trigger
-      if (moreOpen) {
-        setMoreOpen(false)
-        return
-      }
-      actionsRef.current?.closeView?.()
-      const rect = trigger.getBoundingClientRect()
-      const width = Math.min(244, window.innerWidth - 24)
-      const spaceBelow = window.innerHeight - rect.bottom - 20
-      const spaceAbove = rect.top - 12
-      const openAbove = spaceBelow < 320 && spaceAbove > spaceBelow
-      setMorePos({
-        left: Math.max(12, Math.min(rect.right - width, window.innerWidth - width - 12)),
-        top: openAbove ? Math.max(12, rect.top - 8 - Math.min(420, spaceAbove)) : rect.bottom + 8,
-        maxHeight: Math.max(180, Math.min(420, openAbove ? spaceAbove : spaceBelow)),
-      })
-      setMoreOpen(true)
-    }
 
     function openGitHub(view = 'list', options = {}) {
       setGithubInitialView(view)
@@ -4748,86 +4793,48 @@ export function createGitTree(React, glass, request, Choice) {
           label: `${item.group === 'remote' ? '远端' : '本地'} · ${item.name}`})),
     ], [topo])
     const repoName = topo?.name || (path || '').split(/[\\/]/).filter(Boolean).pop() || 'Git 树'
-    const actions = actionsRef.current || {}
     const triggerRefresh = () => {
       if (refreshing) return
       setRefreshing(true)
       setRefresh(value => value + 1)
     }
-    const menuItem = (label, action, props = {}) => h('button', {
-      type: 'button', role: 'menuitem', className: 'gt-menu-item', ...props,
-      onClick: () => { setMoreOpen(false); action?.() },
-    }, label)
     return h('section', {className: 'git-view'},
-      h('header', {className: 'git-view-head'},
-        h('div', {className: 'git-view-head-top'},
-          h('div', {className: 'git-repo-line'},
-            h('h1', {className: 'git-repo-title', title: path || ''}, repoName),
-            topo && h('span', {className: 'git-integration'},
-              h(Choice, {items: integrationItems, value: integration,
-                onValueChange: chooseIntegration, 'aria-label': '集成分支'})),
-            head && h('span', {className: 'git-head'},
-              head.detached ? `detached · ${head.short}` : head.branch || '空仓库'),
-            topo?.upstream && h('span', {className: 'git-upstream'},
-              `上游 ${topo.upstream} · ↑${topo.ahead} ↓${topo.behind}`),
-            upstreamHint && h('button', {type: 'button', className: 'git-upstream-update',
-              title: `${upstreamUpdate?.remote_changed ? `远端 ${upstreamUpdate.short} · ` : ''}`
-                + `本地跟踪 ${upstreamHint.upstream_short || '未获取'} · origin/main `
-                + `${upstreamHint.origin_short || '未获取'} · 本地 main `
-                + `${upstreamHint.local_short || '未获取'}，点击前往 Fork 同步`,
-              onClick: () => openGitHub('fork', {branch: 'main'})},
-            'upstream/main 提示 · ', h('span', null,
-              upstreamUpdateSummary(upstreamHint))),
-            topo && h('span', {className: 'git-dirty' + (topo.dirty ? ' on' : '')},
-              topo.dirty ? `${topo.dirty} 改动` : '干净'),
-            topo?.worktrees?.length > 0 && h('span', {className: 'git-upstream git-worktree-count'},
-              `${topo.worktrees.length} 工作树`)),
+      h('div', {className: 'git-view-head'},
+        h('div', {className: 'git-repo-line'},
+          h('strong', {title: path}, repoName),
+          topo && h('span', {className: 'git-integration'},
+            h(Choice, {items: integrationItems, value: integration,
+              onValueChange: chooseIntegration, 'aria-label': '集成分支'})),
+          head && h('span', {className: 'git-head'},
+            head.detached ? `detached · ${head.short}` : head.branch || '空仓库'),
+          topo?.upstream && h('span', {className: 'git-upstream'},
+            `上游 ${topo.upstream} · ↑${topo.ahead} ↓${topo.behind}`),
+          upstreamHint && h('button', {type: 'button', className: 'git-upstream-update',
+            title: `${upstreamUpdate?.remote_changed ? `远端 ${upstreamUpdate.short} · ` : ''}`
+              + `本地跟踪 ${upstreamHint.upstream_short || '未获取'} · origin/main `
+              + `${upstreamHint.origin_short || '未获取'} · 本地 main `
+              + `${upstreamHint.local_short || '未获取'}，点击前往 Fork 同步`,
+            onClick: () => openGitHub('fork', {branch: 'main'})},
+          'upstream/main 提示 · ', h('span', null,
+            upstreamUpdateSummary(upstreamHint))),
+          topo && h('span', {className: 'git-dirty' + (topo.dirty ? ' on' : '')},
+            topo.dirty ? `${topo.dirty} 个未提交文件` : '工作区干净'),
+          topo?.worktrees?.length > 0 && h('span', {className: 'git-upstream'},
+            `${topo.worktrees.length} 个工作树`)),
+        h('div', {className: 'git-view-tools'},
           h(SegmentedControl, {className: 'git-view-switch', items: [
             {value: 'topology', label: '开发拓扑'},
             {value: 'history', label: '提交历史'},
           ], value: mode, onValueChange: value => {
             actionsRef.current?.closeView?.()
             setMode(value)
-          }})),
-        h('div', {className: 'git-view-tools'},
-          btn('刷新', triggerRefresh, {
-            size: 'sm', className: 'git-secondary-btn',
-            loading: refreshing, disabled: refreshing,
-            title: '刷新 Git 信息',
-          }),
-          btn('Fetch', () => actionsRef.current?.openFetch?.(), {
-            size: 'sm', className: 'git-secondary-btn',
-          }),
-          btn('同步分支', () => actionsRef.current?.openSync?.(), {
-            size: 'sm', className: 'git-secondary-btn',
-            title: '本地分支与远程分支自动同步，分叉时停止',
-          }),
-          actions.forkReady && btn('Fork 同步', () => actionsRef.current?.openForkSync?.(), {
-            size: 'sm', className: 'git-secondary-btn',
-            title: '将上游仓库同步到个人 Fork（upstream → origin），仅快进，不强推',
-          }),
-          actions.forkReady && btn(actions.mainSyncBusy ? '同步 main 中…' : '一键同步 main',
-            () => actionsRef.current?.openMainSync?.(), {
-              size: 'sm', className: 'git-secondary-btn',
-              disabled: !!actions.mainSyncBusy,
-              title: '将 upstream/main 快进同步到 origin/main 与本地 main，不强推、不 reset',
-            }),
-          btn('工作树', () => actionsRef.current?.openWorktrees?.(), {
-            size: 'sm', className: 'git-secondary-btn',
-          }),
-          btn('提交', () => actionsRef.current?.openCommit?.(), {
-            variant: 'filled', size: 'sm', className: 'git-primary-btn',
-          }),
-          btn('Push', () => actionsRef.current?.openPush?.(), {
-            size: 'sm', className: 'git-secondary-btn',
-            title: '推送当前分支到远端',
-          }),
+          }}),
           btn(prNeedsUpstream ? '配置原始仓库'
             : githubStatus?.connected && githubStatus.repository && openGithubPullCount
               ? `PR · ${openGithubPullCount}` : 'PR',
           () => openGitHub('list'),
           {size: 'sm',
-            className: 'gt-pr-trigger git-secondary-btn'
+            className: 'gt-pr-trigger'
               + (githubStatus?.connected && githubStatus.repository ? ' on' : '')
               + (prNeedsUpstream ? ' setup' : ''),
             title: prNeedsUpstream
@@ -4835,26 +4842,12 @@ export function createGitTree(React, glass, request, Choice) {
               : githubStatus?.connected && githubStatus.repository
                 ? '查看 Pull Requests 或创建新的 PR'
                 : '配置 GitHub 并管理 Pull Request'}),
-          btn(actions.conflictLabel || '冲突处理',
-            () => actionsRef.current?.openConflicts?.(), {
-              size: 'sm',
-              className: 'git-secondary-btn' + (actions.conflictActive ? ' gt-alert' : ''),
-            }),
-          btn('批量操作', () => actionsRef.current?.openBatch?.(), {
-            size: 'sm', className: 'git-secondary-btn',
-          }),
-          btn('操作记录', () => actionsRef.current?.openLogs?.(), {
-            size: 'sm', className: 'git-secondary-btn',
-          }),
-          btn('交接信息', () => actionsRef.current?.copyHandoff?.(), {
-            size: 'sm', className: 'git-secondary-btn',
-          }),
-          btn(actions.viewAdjusted ? (actions.viewLabel || '视图设置') : '视图设置',
-            event => actionsRef.current?.openView?.(event?.currentTarget), {
-              size: 'sm',
-              className: 'git-secondary-btn gt-view-trigger' + (actions.viewAdjusted ? ' gt-filter-on' : ''),
-              title: '统一设置关注分支、提交范围和拓扑精简',
-            }))),
+          btn(null, triggerRefresh, {
+            size: 'sm', icon: icons.refresh, disabled: refreshing,
+            className: 'git-refresh-btn' + (refreshing ? ' spinning' : ''),
+            'aria-label': '刷新 Git 信息', 'aria-busy': refreshing,
+            title: refreshing ? '正在刷新 Git 信息…' : '刷新 Git 信息',
+          }))),
       error && h('p', {className: 'git-error', role: 'alert'}, error),
       notice && h('p', {className: 'git-notice', role: 'status'}, notice),
       busy && !topo && h('p', {className: 'git-empty'}, '正在读取仓库拓扑…'),

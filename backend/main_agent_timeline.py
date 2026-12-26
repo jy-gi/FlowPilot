@@ -82,6 +82,21 @@ def _decode(row):
 def read(conn, agent_id, cursor="", before=0, before_event=0, limit=40):
     import main_agents as agents
 
+    def hydrate(payload):
+        if not payload:
+            return payload
+        messages = list(payload.get("messages") or [])
+        edits = list(payload.get("edits") or [])
+        if edits:
+            messages.extend(edits)
+        agents._hydrate_image_items(
+            conn,
+            agent_id,
+            messages=messages,
+            events=payload.get("events") or [],
+        )
+        return payload
+
     limit = max(1, min(100, limit))
     history = bool(before or before_event)
     try:
@@ -118,7 +133,7 @@ def read(conn, agent_id, cursor="", before=0, before_event=0, limit=40):
             else:
                 eid = rows[-1]["rowid"]
     if history:
-        return result
+        return hydrate(result)
     token = f"{mid}.{eid}.{revision}.{task_revision}.{context_revision}.{status}"
     if token == cursor:
         return Response(status_code=204)
@@ -149,4 +164,4 @@ def read(conn, agent_id, cursor="", before=0, before_event=0, limit=40):
     if "status" in result:
         agents._live_phase(conn, result)
     result["cursor"] = token
-    return result
+    return hydrate(result)

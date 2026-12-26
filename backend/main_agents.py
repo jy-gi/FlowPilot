@@ -4153,6 +4153,7 @@ def _messages(conn, agent_id: str) -> list[dict]:
         except (TypeError, json.JSONDecodeError):
             item["metadata"] = {}
         result.append(main_agent_outputs.summarize(item))
+    _hydrate_image_items(conn, agent_id, messages=result)
     return result
 
 
@@ -4355,7 +4356,158 @@ def _local_path_from_file_url(value: str) -> str:
         return ""
 
 
-def _image_view_entries(event: dict, agent: dict) -> list[dict]:
+def _safe_image_url(value: str) -> str:
+    text = _safe_image_ref(value)
+    if not text:
+        return ""
+    lowered = text.lower()
+    if lowered.startswith(("http://", "https://")):
+        return text
+    if text.startswith("/") and not text.startswith(("//", "/\\")):
+        return text
+    return ""
+
+
+def _image_path_key(value: str) -> str:
+    text = str(value or "").strip()
+    if not text:
+        return ""
+    try:
+        resolved = Path(text).expanduser().resolve(strict=False)
+    except (OSError, ValueError):
+        resolved = Path(text)
+    return os.path.normcase(str(resolved))
+
+
+def _resolved_image_file(value: str) -> Path | None:
+    text = str(value or "").strip()
+    if not text:
+        return None
+    try:
+        resolved = Path(text).expanduser().resolve()
+    except (OSError, ValueError):
+        return None
+    return resolved if resolved.is_file() else None
+
+
+def _raster_image_mime_for_file(path: Path | None) -> str:
+    if path is None or path.suffix.lower() not in WORKSPACE_IMAGE_MIMES:
+        return ""
+    try:
+        if path.stat().st_size > attachments.MAX_FILE_SIZE_BYTES:
+            return ""
+        with path.open("rb") as handle:
+            head = handle.read(32)
+    except OSError:
+        return ""
+    return _sniff_raster_image_mime(head)
+
+
+def _viewed_image_url(agent_id: str, path: Path) -> str:
+    return (
+        f"/api/workbench/main-agents/{quote(agent_id, safe='')}"
+        f"/viewed-images?path={quote(str(path), safe='')}"
+    )
+
+
+def _recorded_image_path_keys(conn, agent_id: str) -> set[str]:
+    keys: set[str] = set()
+
+    def collect(raw_items) -> None:
+        items = raw_items if isinstance(raw_items, list) else [raw_items]
+        for raw in items:
+            if isinstance(raw, dict):
+                value = raw.get("path")
+            elif isinstance(raw, str):
+                value = raw
+            else:
+                continue
+            if isinstance(value, str) and value.lower().startswith("file://"):
+                value = _local_path_from_file_url(value)
+            path = _safe_image_ref(value)
+            if path:
+                keys.add(_image_path_key(path))
+
+    for row in conn.execute(
+        """SELECT metadata FROM wb_main_agent_message
+        WHERE agent_id=? AND metadata LIKE '%"images"%'""",
+        (agent_id,),
+    ).fetchall():
+        try:
+            metadata = json.loads(row["metadata"] or "{}")
+        except (TypeError, json.JSONDecodeError):
+            continue
+        if isinstance(metadata, dict):
+            collect(metadata.get("images"))
+    for row in conn.execute(
+        "SELECT data FROM wb_main_agent_event WHERE agent_id=? AND kind='image'",
+        (agent_id,),
+    ).fetchall():
+        try:
+            data = json.loads(row["data"] or "{}")
+        except (TypeError, json.JSONDecodeError):
+            continue
+        if isinstance(data, dict):
+            collect(data)
+    return keys
+
+
+def _image_attachment_index(conn, agent: dict) -> dict[str, dict[str, dict]]:
+    empty = {"by_path": {}, "by_id": {}}
+    if conn is None:
+        return empty
+    agent_id = str(agent.get("id") or "").strip()
+    requirement_id = str(agent.get("requirement_id") or "").strip()
+    if not agent_id:
+        return empty
+    by_path: dict[str, dict[str, str]] = {}
+    by_id: dict[str, dict[str, str]] = {}
+
+    def add(info: dict[str, str]) -> None:
+        attachment_id = str(info.get("attachment_id") or "")
+        if attachment_id and attachment_id not in by_id:
+            by_id[attachment_id] = info
+        path_key = _image_path_key(info.get("path", ""))
+        if path_key and path_key not in by_path:
+            by_path[path_key] = info
+
+    for item in attachments.list_attachments_for_agent(conn, agent_id, kind="image"):
+        attachment_id = str(item.get("id") or "")
+        file_path = str(item.get("internal_path") or "")
+        if not attachment_id or _resolved_image_file(file_path) is None:
+            continue
+        add({
+            "attachment_id": attachment_id,
+            "path": file_path,
+            "url": (
+                f"/api/workbench/main-agents/{quote(agent_id, safe='')}"
+                f"/attachments/{quote(attachment_id, safe='')}/content"
+            ),
+            "filename": str(item.get("filename") or Path(file_path).name),
+            "mime": str(item.get("mime_type") or ""),
+        })
+
+    if requirement_id:
+        for item in requirement_attachments.prompt_items_for_requirement(conn, requirement_id):
+            if item.get("kind") != "image":
+                continue
+            attachment_id = str(item.get("id") or "")
+            file_path = str(item.get("internal_path") or "")
+            url = _safe_image_url(str(item.get("url") or ""))
+            if not attachment_id or not url or _resolved_image_file(file_path) is None:
+                continue
+            add({
+                "attachment_id": attachment_id,
+                "path": file_path,
+                "url": url,
+                "filename": str(item.get("filename") or Path(file_path).name),
+                "mime": str(item.get("mime_type") or ""),
+            })
+
+    return {"by_path": by_path, "by_id": by_id}
+
+
+def _image_view_entries(event: dict, agent: dict, conn=None) -> list[dict]:
     raw_items = event.get("images")
     if isinstance(raw_items, list) and raw_items:
         raw_list = [item for item in raw_items if isinstance(item, (dict, str))]
@@ -4368,6 +4520,7 @@ def _image_view_entries(event: dict, agent: dict) -> list[dict]:
         worktree_resolved = Path(worktree_text).resolve() if worktree_text else None
     except OSError:
         worktree_resolved = None
+    index = _image_attachment_index(conn, agent)
 
     entries: list[dict] = []
     seen: set[tuple[tuple[str, str], ...]] = set()
@@ -4408,18 +4561,41 @@ def _image_view_entries(event: dict, agent: dict) -> list[dict]:
                 resolved = candidate.resolve()
             except (OSError, ValueError):
                 resolved = None
-        if (
-            resolved is not None
-            and worktree_resolved is not None
-            and resolved.is_relative_to(worktree_resolved)
-            and resolved.is_file()
-            and not entry.get("url")
-        ):
-            relative = resolved.relative_to(worktree_resolved).as_posix()
-            entry["url"] = (
-                f"/api/workbench/main-agents/{quote(str(agent.get('id') or ''), safe='')}"
-                f"/workspace-images?path={quote(relative, safe='')}"
-            )
+        path_key = _image_path_key(str(resolved)) if resolved is not None else _image_path_key(path_text)
+        attachment_id = str(entry.get("attachment_id") or "")
+        attachment = index["by_id"].get(attachment_id) if attachment_id else None
+        if attachment is None and path_key:
+            attachment = index["by_path"].get(path_key)
+        if attachment:
+            entry["attachment_id"] = attachment["attachment_id"]
+            entry["url"] = attachment["url"]
+            if not entry.get("filename"):
+                entry["filename"] = attachment["filename"]
+            if not entry.get("mime"):
+                entry["mime"] = attachment["mime"]
+        elif attachment_id and not entry.get("url"):
+            entry.pop("attachment_id", None)
+        if entry.get("url"):
+            safe_url = _safe_image_url(entry["url"])
+            if safe_url and "/viewed-images?" in safe_url and _raster_image_mime_for_file(resolved) == "":
+                entry.pop("url", None)
+            elif safe_url:
+                entry["url"] = safe_url
+            else:
+                entry.pop("url", None)
+        raster_mime = _raster_image_mime_for_file(resolved)
+        if raster_mime and not entry.get("mime"):
+            entry["mime"] = raster_mime
+        if raster_mime and not entry.get("url"):
+            owner = str(agent.get("id") or "")
+            if worktree_resolved is not None and resolved.is_relative_to(worktree_resolved):
+                relative = resolved.relative_to(worktree_resolved).as_posix()
+                entry["url"] = (
+                    f"/api/workbench/main-agents/{quote(owner, safe='')}"
+                    f"/workspace-images?path={quote(relative, safe='')}"
+                )
+            elif owner:
+                entry["url"] = _viewed_image_url(owner, resolved)
         if not entry.get("filename"):
             source = entry.get("path") or entry.get("url") or ""
             if source:
@@ -4433,12 +4609,59 @@ def _image_view_entries(event: dict, agent: dict) -> list[dict]:
                 entry["mime"] = mime
         if not entry:
             continue
-        signature = tuple(sorted(entry.items()))
+        entry["previewable"] = bool(entry.get("url"))
+        signature = tuple(sorted((key, str(value)) for key, value in entry.items()))
         if signature in seen:
             continue
         seen.add(signature)
         entries.append(entry)
     return entries
+
+
+def _hydrate_image_items(
+    conn,
+    agent_id: str,
+    *,
+    messages: list[dict] | None = None,
+    events: list[dict] | None = None,
+) -> None:
+    message_items = [item for item in (messages or []) if isinstance(item, dict)]
+    event_items = [item for item in (events or []) if isinstance(item, dict)]
+    has_images = any(
+        isinstance(item.get("metadata"), dict)
+        and isinstance(item["metadata"].get("images"), list)
+        and item["metadata"]["images"]
+        for item in message_items
+    ) or any(
+        item.get("kind") == "image" and isinstance(item.get("data"), dict)
+        for item in event_items
+    )
+    if not has_images:
+        return
+    row = conn.execute(
+        "SELECT id, worktree_path, requirement_id FROM wb_main_agent WHERE id=?",
+        (agent_id,),
+    ).fetchone()
+    if not row:
+        return
+    agent = dict(row)
+    for item in message_items:
+        metadata = item.get("metadata")
+        if not isinstance(metadata, dict):
+            continue
+        images = metadata.get("images")
+        if not isinstance(images, list) or not images:
+            continue
+        metadata["images"] = _image_view_entries({"images": images}, agent, conn=conn)
+    for item in event_items:
+        if item.get("kind") != "image":
+            continue
+        data = item.get("data")
+        if not isinstance(data, dict):
+            continue
+        entries = _image_view_entries({"images": [data]}, agent, conn=conn)
+        if entries:
+            item["data"] = {**data, **entries[0]}
 
 
 def _image_view_description(entries: list[dict]) -> str:
@@ -4512,6 +4735,15 @@ def _record_harness_event(connect, event: dict) -> None:
     data = event.get("data") or {}
     try:
         with connect() as conn:
+            if str(event.get("kind") or "") == "image" and isinstance(data, dict):
+                row = conn.execute(
+                    "SELECT id, worktree_path, requirement_id FROM wb_main_agent WHERE id=?",
+                    (str(event.get("agent_id") or ""),),
+                ).fetchone()
+                if row:
+                    entries = _image_view_entries({"images": [data]}, dict(row), conn=conn)
+                    if entries:
+                        data = {**data, **entries[0]}
             detail, data = main_agent_outputs.capture_event(
                 conn,
                 str(event.get("agent_id") or ""),
@@ -4583,6 +4815,7 @@ def _agent_events(conn, agent_id: str, *, after_rowid: int = 0, limit: int = 120
         except (TypeError, json.JSONDecodeError):
             item["data"] = {}
         items.append(main_agent_outputs.summarize(item))
+    _hydrate_image_items(conn, str(agent_id), events=items)
     return items
 
 
@@ -6389,7 +6622,7 @@ def _run_codex_cli_main_loop(
                     },
                 )
             elif kind == "image_view":
-                images = _image_view_entries(event, agent)
+                images = _image_view_entries(event, agent, conn=conn)
                 description = _image_view_description(images)
                 _insert_message(
                     conn,
@@ -8886,6 +9119,29 @@ def register(router: APIRouter, connect, database: str, wb_scheduler):
             media_type=str(item.get("mime_type") or "application/octet-stream"),
             filename=str(item.get("filename") or storage_path.name),
             content_disposition_type=disposition,
+            headers={"X-Content-Type-Options": "nosniff"},
+        )
+
+    @router.get("/main-agents/{agent_id}/viewed-images")
+    def get_main_agent_viewed_image(agent_id: str, path: str = ""):
+        raw_path = _safe_image_ref(path)
+        if not raw_path or not Path(raw_path).is_absolute():
+            raise HTTPException(404, "图片不存在")
+        with connect() as conn:
+            if not conn.execute("SELECT 1 FROM wb_main_agent WHERE id=?", (agent_id,)).fetchone():
+                raise HTTPException(404, "主 Agent 会话不存在")
+            allowed = _recorded_image_path_keys(conn, agent_id)
+        if _image_path_key(raw_path) not in allowed:
+            raise HTTPException(404, "图片不存在")
+        resolved = _resolved_image_file(raw_path)
+        mime = _raster_image_mime_for_file(resolved)
+        if resolved is None or not mime:
+            raise HTTPException(404, "图片不存在")
+        return FileResponse(
+            path=str(resolved),
+            media_type=mime,
+            filename=resolved.name,
+            content_disposition_type="inline",
             headers={"X-Content-Type-Options": "nosniff"},
         )
 
