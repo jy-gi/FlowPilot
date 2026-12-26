@@ -21,3 +21,10 @@ test('设置弹窗只保留模型与密钥配置', async () => {
   assert.doesNotMatch(settings, /通用与专业模式|专业模式|首页文档处理模式|代码任务默认执行引擎/)
   assert.doesNotMatch(settings, /SegmentedControl/)
 })
+
+test('GitHub 登录入口在桌面与移动端都保留钥匙图标', async () => {
+  const shell = await readFile(join(frontend, 'shell.js'), 'utf8')
+  assert.match(shell, /const accountBtn = btn\(accountLabel,[\s\S]*?icon:icon\('key'\)/)
+  assert.match(shell, /fp-account-label/)
+  assert.match(shell, /fp-account-dot/)
+})

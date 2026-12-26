@@ -655,6 +655,13 @@ function normalizeWorkspacePath(value) {
   return raw
 }
 
+function isWorkspaceRelativePath(value) {
+  const raw = cleanImageRef(value)
+  if (!raw) return false
+  if (/^[a-zA-Z]:[\\/]/.test(raw) || raw.startsWith('/') || raw.startsWith('\\\\')) return false
+  return !raw.split(/[\\/]+/).some(segment => segment === '..')
+}
+
 function encodedAgentId(agentId) {
   const raw = text(agentId)
   if (!raw) return ''
@@ -679,7 +686,7 @@ function attachmentImageUrl(agentId, attachmentId) {
 export function workspaceImageUrl(agentId, path) {
   const owner = encodedAgentId(agentId)
   const normalizedPath = normalizeWorkspacePath(path)
-  if (!owner || !normalizedPath) return ''
+  if (!owner || !normalizedPath || !isWorkspaceRelativePath(normalizedPath)) return ''
   try {
     return `/api/workbench/main-agents/${owner}/workspace-images?path=${encodeURIComponent(normalizedPath)}`
   } catch {
@@ -789,6 +796,7 @@ function describeImage(item, context, agentId) {
     source = safeUrl ? {url: reference} : {path}
   }
   if (!isObject(source)) return null
+  if (source.previewable === false) return null
 
   const safeUrlCandidates = [
     source.url,

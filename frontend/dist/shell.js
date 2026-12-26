@@ -108,7 +108,7 @@ export function createShell(React, Workspace, samples, request, upload, glass, C
       accountDot, h('span',{className:'fp-account-text'},account))
     const accountBtn = btn(accountLabel, workspace.openAccount, {
       className:'fp-key fp-account is-' + accountState + (status?.connected ? ' connected' : ''),
-      size:'md', ...(mobile ? {icon:icon('key')} : {}),
+      size:'md', icon:icon('key'),
       title:account, 'aria-label':'GitHub 登录状态 · ' + account})
 
     if(mobile) return h('header',{className:'mobile-nav'},brand,

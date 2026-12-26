@@ -5,6 +5,7 @@ import {readFileSync} from 'node:fs'
 import {
   agentWorktreeLabel,
   branchSyncItems,
+  createGitViewStore,
   defaultSyncBranch,
   ignoreCandidateFiles,
   loadTopology,
@@ -15,6 +16,20 @@ import {
   topologyBranch,
   watchUpstreamMain,
 } from './dist/git-tree.js'
+
+test('Git 树视图 store 通知最新快照并忽略无变化更新', () => {
+  const store = createGitViewStore()
+  const seen = []
+  const unsubscribe = store.subscribe(value => seen.push(value))
+  store.set(current => ({...current, open: true}))
+  assert.equal(seen.length, 1)
+  assert.equal(seen[0].open, true)
+  store.set(current => ({...current, open: true}))
+  assert.equal(seen.length, 1)
+  unsubscribe()
+  store.set(current => ({...current, open: false}))
+  assert.equal(seen.length, 1)
+})
 
 test('branch sync options include remote-only branches with a clear label', () => {
   const items = branchSyncItems(
@@ -87,6 +102,60 @@ test('manual gitignore selection lists only untracked files except gitignore its
   assert.deepEqual(ignoreCandidateFiles(files), [
     {path: 'build.log', untracked: true, conflict: false},
   ])
+})
+
+test('Git 树保持 PR187 前的画布功能条与右上模式/PR/刷新', () => {
+  const source = readFileSync(new URL('./dist/git-tree.js', import.meta.url), 'utf8')
+  const css = readFileSync(new URL('./dist/collaboration.css', import.meta.url), 'utf8')
+  const topo = source.indexOf('function Topology(')
+  const topoView = source.indexOf("className: 'git-topology-view'", topo)
+  const actionbar = source.indexOf("className: 'gt-actionbar'", topo)
+  const graph = source.indexOf('h(Graph', actionbar)
+  assert.ok(topo >= 0 && topoView > topo && actionbar > topoView && graph > actionbar)
+  assert.match(source.slice(topoView, actionbar), /active && h\(React\.Fragment/)
+
+  const gitTree = source.indexOf('return function GitTree(')
+  const head = source.indexOf("className: 'git-view-head'", gitTree)
+  const tools = source.indexOf("className: 'git-view-tools'", head)
+  const pr = source.indexOf("className: 'gt-pr-trigger'", tools)
+  const refresh = source.indexOf("className: 'git-refresh-btn'", tools)
+  const topologyMount = source.indexOf('h(Topology', tools)
+  assert.ok(head > gitTree && tools > head)
+  assert.ok(pr > tools && refresh > pr && topologyMount > refresh)
+  const header = source.slice(head, topologyMount)
+  assert.doesNotMatch(header, /git-more-btn|git-more-menu|git-primary-btn|更多 Git 操作/)
+  assert.doesNotMatch(header, /btn\('提交'/)
+  assert.doesNotMatch(source, /git-more-btn|git-more-menu/)
+  assert.doesNotMatch(source, /git-view-head-top/)
+
+  const bar = source.slice(actionbar, graph)
+  for (const action of [
+    'openCommit', 'openFetch', 'openPush', 'openBranchSync', 'onOpenForkSync',
+    'syncMainFromUpstream', 'openWorktrees', 'openConflicts', 'openBatch',
+    'openLogs', 'copyHandoff', 'openViewMenu',
+  ]) {
+    assert.ok(bar.includes(action), `missing ${action}`)
+  }
+
+  assert.match(css, /\.git-view-head\{[^}]*display:flex[^}]*flex-wrap:wrap/)
+  assert.doesNotMatch(css, /\.git-view-head\{[^}]*flex-direction:column/)
+  assert.match(css, /\.git-view-tools\{[^}]*display:flex[^}]*flex:none/)
+  assert.match(css, /\.gt-actionbar\{[^}]*position:absolute[^}]*top:10px/)
+  assert.match(css, /\.gt-actionbar\{[^}]*overflow-x:auto/)
+})
+
+test('Git 树视图弹层不触发拓扑整树重绘并避免高成本模糊', () => {
+  const source = readFileSync(new URL('./dist/git-tree.js', import.meta.url), 'utf8')
+  const css = readFileSync(new URL('./dist/collaboration.css', import.meta.url), 'utf8')
+
+  assert.match(source, /function createGitViewStore\(\)/)
+  assert.match(source, /function GitViewPanel\(\{store, renderContent\}\)[\s\S]*?useGitViewStore\(store\)/)
+  assert.match(source, /h\(GitViewTrigger, \{[\s\S]*?store: viewStore/)
+  assert.match(source, /h\(GitViewPanel, \{store: viewStore, renderContent: renderViewPanelContent\}\)/)
+  assert.doesNotMatch(source, /const \[viewOpen, setViewOpen\] = useState/)
+  assert.doesNotMatch(source, /viewPanelMotion/)
+  assert.doesNotMatch(css, /\.gt-view-panel\{[^}]*backdrop-filter/)
+  assert.match(css, /\.gt-focus-row\{[^}]*content-visibility:auto/)
 })
 
 test('removing one recent repository keeps every other history item', () => {

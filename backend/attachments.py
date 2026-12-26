@@ -453,6 +453,26 @@ def list_attachments_for_message(conn: sqlite3.Connection, agent_id: str, messag
     return [serialize_attachment(dict(zip(cols, r)), include_preview=False) for r in rows]
 
 
+def list_attachments_for_agent(
+    conn: sqlite3.Connection,
+    agent_id: str,
+    *,
+    kind: str = "",
+) -> list[dict]:
+    """List attachments belonging to an agent, optionally filtered by kind."""
+    query = "SELECT * FROM wb_main_agent_attachment WHERE agent_id = ?"
+    params: list[str] = [agent_id]
+    if kind:
+        query += " AND kind = ?"
+        params.append(kind)
+    query += " ORDER BY created ASC"
+    cursor = conn.cursor()
+    cursor.execute(query, params)
+    rows = cursor.fetchall()
+    cols = [col[0] for col in cursor.description]
+    return [serialize_attachment(dict(zip(cols, r)), include_preview=False) for r in rows]
+
+
 def list_draft_attachments(conn: sqlite3.Connection, agent_id: str) -> list[dict]:
     """List unsubmitted draft attachments (message_id IS NULL) for an agent."""
     cursor = conn.cursor()
