@@ -521,6 +521,49 @@ test('工作树路径与状态辅助函数区分共享集成树和单个 PR 树'
   }).label, '已清理')
 })
 
+test('仓库锁面板可释放持锁会话已删除的失联锁', async t => {
+  const sent = []
+  let currentLock = {
+    oid: 'abc123', session_id: 'deleted-session', pr: 208, phase: '验收合并',
+    lost: true, session_exists: false,
+    acquired: '2020-01-01T00:00:00+00:00', renewed: '2020-01-01T00:00:00+00:00',
+  }
+  const page = batchPage((path, options) => {
+    if (path.startsWith('/conflict-agents/repo-lock?')) {
+      return {repo: 'D:/repo', repository: 'owner/repo', lock: currentLock}
+    }
+    if (path === '/conflict-agents/repo-lock/release' && options) {
+      sent.push(JSON.parse(options.body))
+      currentLock = null
+      return {released: true, repo: 'D:/repo', repository: 'owner/repo', lock: null}
+    }
+    if (path.startsWith('/conflict-agents/pulls?')) return {pulls: []}
+    return {}
+  }, '', 'D:/repo', [])
+  t.after(page.close)
+  await page.draw()
+  await page.button('仓库锁').onClick()
+  await page.draw()
+  assert.match(page.text(), /本机已找不到对应会话/)
+  page.nodes().find(node => node.tag === 'input'
+    && node.props?.['aria-label'] === '仓库锁操作者')
+    .props.onChange({target: {value: '管理员'}})
+  page.nodes().find(node => node.tag === 'input'
+    && node.props?.['aria-label'] === '仓库锁释放原因')
+    .props.onChange({target: {value: '清理已删除会话的失联锁'}})
+  await page.draw()
+  const pending = page.button('手动释放失联锁').onClick()
+  await page.draw()
+  page.nodes().find(node => node.props?.confirmLabel === '释放').props.onConfirm()
+  await pending
+  await page.draw()
+  assert.deepEqual(sent, [{
+    repo: 'D:/repo', oid: 'abc123', actor: '管理员',
+    reason: '清理已删除会话的失联锁', confirm: true,
+  }])
+  assert.match(page.text(), /没有冲突处理锁/)
+})
+
 test('冲突详情持续展示统一工作树和每个 PR 工作树位置', async t => {
   const integration = {
     repo_root: 'D:/repo',
