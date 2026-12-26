@@ -85,6 +85,12 @@ def test_manual_feedback_runs_agent_even_without_new_conflicts(tmp_path, monkeyp
 
     def agent(**kw):
         calls.append(kw)
+        assert kw["timeout"] is None
+        kw["on_event"]({"kind": "text", "title": "模型消息", "detail": "检查搜索入口"})
+        kw["on_event"]({"kind": "command", "title": "命令开始", "detail": "git status"})
+        live = client.get(url).json()["session"]["live"]
+        assert live["text"] == "检查搜索入口" and live["activity"] == "执行命令"
+        assert "git status" not in str(live)
         return SimpleNamespace(ok=True, text="已复核", status="completed", error="")
 
     monkeypatch.setattr(ca, "run_cli_harness", agent)
@@ -111,7 +117,10 @@ def test_manual_feedback_runs_agent_even_without_new_conflicts(tmp_path, monkeyp
     prompt = calls[0]["prompt"]
     assert "保留搜索入口" in prompt and "最新工作区快照" in prompt
     assert "PR 完整功能描述" not in prompt and "滚动工作记忆" not in prompt
-    assert client.get(url).json()["session"]["status"] == "awaiting_acceptance"
+    detail = client.get(url).json()
+    assert detail["session"]["status"] == "awaiting_acceptance"
+    assert "live" not in detail["session"]
+    assert [message["content"] for message in detail["messages"] if message["role"] == "assistant"] == ["已复核"]
 
 
 def test_verified_baseline_failure_does_not_block():
@@ -186,6 +195,9 @@ def test_auto_failure_stops_after_two_repairs(batch, monkeypatch):
     monkeypatch.setattr(ca, "_build_env_overrides", lambda *a: {})
     batch.jobs.pop()()
     assert len(calls) == 2, batch.detail()
+    assert all(call["timeout"] is None for call in calls)
+    assert any("第 1/2 次修复" in msg["content"] and "test_x" in msg["content"]
+               for msg in batch.detail()["messages"])
     assert all(call["resume_session_id"] == "" for call in calls)
     assert all(
         "test_x" in call["prompt"] and "禁止暂存" in call["prompt"]

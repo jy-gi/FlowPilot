@@ -1,6 +1,7 @@
 import copy
 from pathlib import Path
 import subprocess
+from types import SimpleNamespace
 
 import pytest
 
@@ -17,6 +18,159 @@ def _sha(path, revision):
         ["git", "-C", str(path), "rev-parse", revision],
         text=True,
     ).strip()
+
+
+@pytest.mark.parametrize("mode", ["auto", "manual"])
+def test_repair_only_regression_then_merge_with_known_failure(tmp_path, monkeypatch, mode):
+    client = _client(tmp_path)
+    root, topic, pulls, _ = _remote_batch_fixture(client, tmp_path, monkeypatch)
+    (topic / "test_core.py").write_text(
+        "from core import value\n"
+        "def test_existing(): assert False, 'existing failure'\n"
+        "def test_value(): assert value > 0\n", encoding="utf-8",
+    )
+    (topic / "core.py").write_text("value = 1\n", encoding="utf-8")
+    _git(topic, "add", ".")
+    _git(topic, "commit", "-m", "baseline with one known failure")
+    _git(root, "merge", "--ff-only", _sha(topic, "HEAD"))
+    _git(root, "push", "upstream", "main")
+    base = _sha(root, "main")
+    (topic / "core.py").write_text("value = -2\n", encoding="utf-8")
+    _git(topic, "commit", "-am", "introduce a regression")
+    _git(topic, "push", "upstream", "HEAD:refs/pull/7/head")
+    pull = pulls[0]
+    pull["head"]["sha"] = _sha(topic, "HEAD")
+    pull.update(mergeable=True, mergeable_state="clean")
+    jobs, merged, repairs = [], [], []
+    client.app.state.workbench_scheduler.enqueue = lambda **job: jobs.append(job["runner"])
+    monkeypatch.setattr(conflict_agent, "_build_env_overrides", lambda *args: {})
+
+    def repair(**kwargs):
+        repairs.append(kwargs["prompt"])
+        assert "test_value" in kwargs["prompt"] and "test_existing" not in kwargs["prompt"]
+        (Path(kwargs["worktree_path"]) / "core.py").write_text("value = 2\n", encoding="utf-8")
+        return SimpleNamespace(ok=True, status="completed", text="已修复新增失败", error="")
+
+    def publish(conn, session, guard):
+        guard()
+        tip = _sha(session["worktree_path"], "HEAD")
+        pull["head"]["sha"] = tip
+        _git(root, "push", "upstream", f"{tip}:refs/pull/7/head")
+        conn.execute("UPDATE wb_conflict_session SET pr_head_sha=? WHERE id=?", (tip, session["id"]))
+        conn.commit()
+        return tip
+
+    def merge(conn, number, body, *, conflict_guard, conflict_repo):
+        conflict_guard()
+        assert body.expected_sha == pull["head"]["sha"]
+        merged.append(number)
+        return {"merged": True}
+
+    monkeypatch.setattr(conflict_agent, "run_cli_harness", repair)
+    monkeypatch.setattr(conflict_agent, "_publish_remote_resolution", publish)
+    monkeypatch.setattr(conflict_agent.github_pr, "get_pull", lambda *a, **kw: {"pull": pull})
+    monkeypatch.setattr(conflict_agent.github_pr, "merge_pull", merge)
+    response = client.post(API + "/batches", json={
+        "repo": str(root), "pr_numbers": [7], "merge_mode": mode,
+    })
+    assert response.status_code == 202, response.text
+    url = f"{API}/sessions/{response.json()['session_id']}"
+    jobs.pop()()
+    detail = client.get(url).json()
+    assert not detail["session"]["last_error"], detail["session"]["last_error"]
+    assert len(repairs) == 1
+    messages = [msg["content"] for msg in detail["messages"]]
+    assert sum("开始验证合并结果" in text for text in messages) == 2
+    assert any("第 1/2 次修复" in text and "test_value" in text for text in messages)
+    assert any("不阻止合并" in text and "test_existing" in text and base[:12] in text for text in messages)
+    test, = detail["triage"]["tests"]
+    assert test["status"] == "deferred" and test["baseline"] == "failed"
+    assert len(test["failures"]) == 1 and "test_existing" in test["failures"][0]["case"]
+    if mode == "manual":
+        assert not merged and detail["session"]["status"] == "awaiting_acceptance"
+        client.post(url + "/accept", json={}).raise_for_status()
+    assert merged == [7]
+
+
+@pytest.mark.parametrize("mode", ["auto", "manual"])
+def test_sequential_merge_resolves_second_pr_against_first(tmp_path_factory, monkeypatch, mode):
+    folder = tmp_path_factory.mktemp("sequential")
+    client = _client(folder)
+    root, worktree, pulls, common = _remote_batch_fixture(client, folder, monkeypatch, numbers=(7, 8))
+    filename = "test_labels.py"
+    for number, pull in enumerate(pulls, 7):
+        _git(worktree, "switch", "-c", f"topic-{number}", common)
+        (worktree / filename).write_text(f"def test_label_{number}(): assert {number} > 0\n", encoding="utf-8")
+        _git(worktree, "add", filename)
+        _git(worktree, "commit", "-m", f"label {number}")
+        _git(worktree, "push", "upstream", f"HEAD:refs/pull/{number}/head")
+        pull["head"]["sha"] = _sha(worktree, "HEAD")
+        pull.update(mergeable=True, mergeable_state="clean")
+    jobs, merged, calls = [], [], []
+    client.app.state.workbench_scheduler.enqueue = lambda **job: jobs.append(job["runner"])
+    monkeypatch.setattr(conflict_agent, "_build_env_overrides", lambda *args: {})
+
+    def resolve(**kwargs):
+        calls.append(kwargs["task_id"])
+        assert merged == [7] and kwargs["timeout"] is None
+        assert "保留双方测试" in kwargs["prompt"]
+        source = Path(kwargs["worktree_path"]) / filename
+        assert "<<<<<<<" in source.read_text(encoding="utf-8")
+        source.write_text("def test_label_7(): assert 7 > 0\ndef test_label_8(): assert 8 > 0\n", encoding="utf-8")
+        return SimpleNamespace(ok=True, status="completed", text="已整合两条测试", error="")
+
+    def publish(conn, session, guard):
+        guard()
+        tip = _sha(session["worktree_path"], "HEAD")
+        pulls[1]["head"]["sha"] = tip
+        _git(root, "push", "upstream", f"{tip}:refs/pull/8/head")
+        conn.execute("UPDATE wb_conflict_session SET pr_head_sha=? WHERE id=?", (tip, session["id"]))
+        conn.commit()
+        return tip
+
+    def merge(conn, number, body, *, conflict_guard, conflict_repo):
+        conflict_guard()
+        assert body.expected_sha == pulls[number - 7]["head"]["sha"]
+        _git(root, "merge", "--no-ff", body.expected_sha, "-m", f"merge {number}")
+        _git(root, "push", "upstream", "main")
+        merged.append(number)
+        return {"merged": True, "sha": _sha(root, "main")}
+
+    monkeypatch.setattr(conflict_agent, "run_cli_harness", resolve)
+    monkeypatch.setattr(conflict_agent, "_publish_remote_resolution", publish)
+    monkeypatch.setattr(conflict_agent.github_pr, "get_pull", lambda db, number, **kw: {"pull": pulls[number - 7]})
+    monkeypatch.setattr(conflict_agent.github_pr, "merge_pull", merge)
+    request = {
+        "repo": str(root), "pr_numbers": [7, 8], "merge_mode": mode,
+        "instruction": "依次合并 PR 到 main，注意处理冲突，保留双方测试",
+        "auto_cleanup_worktree": True, "expected_heads": {str(item["number"]): item["head"]["sha"] for item in pulls},
+    }
+    stale = client.post(API + "/batches", json={**request, "expected_heads": {"7": common, "8": common}})
+    assert stale.status_code == 409 and not jobs
+    response = client.post(API + "/batches", json=request)
+    assert response.status_code == 202, response.text
+    sessions = response.json()["sessions"]
+    for index, session in enumerate(sessions):
+        url = f"{API}/sessions/{session['id']}"
+        base = _sha(root, "main")
+        assert len(jobs) == 1
+        jobs.pop()()
+        detail = client.get(url).json()
+        assert not detail["session"]["last_error"], detail["session"]["last_error"]
+        assert detail["triage"]["base"] == base
+        assert detail["triage"]["tests"][0]["completed_cases"] == index + 1
+        if mode == "manual":
+            assert detail["session"]["status"] == "awaiting_acceptance" and not jobs
+            assert len(merged) == index and Path(detail["session"]["worktree_path"]).is_dir()
+            accepted = client.post(url + "/accept", json={})
+            assert accepted.status_code == 200, accepted.text
+        result = client.get(url).json()["session"]
+        assert result["status"] == "merged_cleaned", result.get("cleanup_reason")
+        assert not Path(result["worktree_path"]).exists()
+        assert _sha(root, result["recovery_ref"]) == _sha(root, result["branch"])
+    assert calls == [sessions[1]["id"]] and merged == [7, 8] and not jobs
+    assert result["batch"]["status"] == "completed"
+    assert Path(result["integration"]["worktree_path"]).is_dir()
 
 
 def test_dispatch_discovers_new_prs_without_precreating_worktrees(

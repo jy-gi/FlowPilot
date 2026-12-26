@@ -107,6 +107,29 @@ export function conflictLockLabel(value) {
 }
 
 const modes = {manual: '逐条人工验收', auto: '自动合并'}
+
+export function conflictInstructionPulls(instruction, pulls) {
+  const eligible = pulls.filter(pull => !pull.draft && pull.state === 'open'
+    && pull.base?.ref === 'main' && pull.head?.sha)
+  const numbers = [...new Set(Array.from(instruction.matchAll(/(?:pr\s*#?|#)\s*(\d+)/gi),
+    match => Number(match[1])))]
+  const remaining = instruction.replace(/(?:pr\s*#?|#)\s*\d+/gi, '')
+  if (/\d/.test(remaining) || /排除|除了|跳过|不要合并|不合并|除外|仅限|except|exclude/i.test(instruction)) {
+    throw new Error('请明确写出要处理的 PR 编号（如 #12、#15），或在列表中勾选。')
+  }
+  if (!numbers.length) {
+    if (!/pr/i.test(instruction) || !/合并|合入|merge/i.test(instruction) || !/main/i.test(instruction)) {
+      throw new Error('请指定 PR 编号，或输入“依次合并开放 PR 到 main，注意处理冲突”。')
+    }
+    if (!eligible.length) throw new Error('当前列表中没有目标为 main 的开放非草稿 PR。')
+    return eligible.sort((left, right) => left.number - right.number)
+  }
+  return numbers.map(number => {
+    const pull = eligible.find(item => item.number === number)
+    if (!pull) throw new Error(`PR #${number} 不在可处理列表中，请核对编号、草稿状态和目标分支。`)
+    return pull
+  })
+}
 function displayRepoName(value) {
   const clean = String(value || '').trim().replace(/[\\/]+$/, '')
   if (!clean) return ''
@@ -123,6 +146,9 @@ export function conflictWorktreeState(session) {
   if (!session) return {label: '未知', note: '等待工作树信息', tone: 'pending'}
   if (session.worktree_deleted) {
     return {label: '已清理', note: '分支与恢复引用已保留', tone: 'cleared'}
+  }
+  if (session.cleanup_state === 'blocked') {
+    return {label: '清理受阻', note: session.cleanup_reason, tone: 'warning'}
   }
   if (!session.worktree_path) return {label: '待创建', note: '执行时按需创建', tone: 'pending'}
   if (session.worktree_exists === false) {
@@ -232,6 +258,8 @@ export function createConflictAgent(React, glass, Choice, request, githubRequest
     const [autoTest, setAutoTest] = useState(true)
     const [autoPush, setAutoPush] = useState(true)
     const [autoCleanup, setAutoCleanup] = useState(false)
+    const [batchCleanup, setBatchCleanup] = useState(null)
+    const cleanupEnabled = batchCleanup ?? Boolean(autoCleanup || watchNewPrs || parallelPrepare)
     const [drafts, setDrafts] = useState({})
     const [batchInstruction, setBatchInstruction] = useState('')
     const [busy, setBusy] = useState(false)
@@ -293,6 +321,7 @@ export function createConflictAgent(React, glass, Choice, request, githubRequest
       setPullRepoLabel('')
       setSelectedPulls([])
       setBatchInstruction('')
+      setBatchCleanup(null)
       setMergeMode('manual')
       setWatchNewPrs(false)
       setParallelPrepare(false)
@@ -315,6 +344,7 @@ export function createConflictAgent(React, glass, Choice, request, githubRequest
         setPulls(data.pulls || [])
         setPullRepoLabel(data.repository?.full_name || data.repo || '')
         setSelectedPulls(ids => ids.filter(id => (data.pulls || []).some(pull => pull.number === id)))
+        return data
       } catch (problem) {
         if (version === pullRequest.current) setPullError(problem.message)
       } finally {
@@ -474,8 +504,10 @@ export function createConflictAgent(React, glass, Choice, request, githubRequest
         : ids.filter(id => id !== number))
     }
     const startBatch = async () => {
+      const instruction = batchInstruction.trim()
+      const fromInstruction = !selectedPulls.length && !!instruction
       if (!pullRepo || currentRepo.current !== pullRepo
-        || (!selectedPulls.length && !watchNewPrs) || batchBusy) return
+        || (!selectedPulls.length && !watchNewPrs && !fromInstruction) || batchBusy || pullBusy) return
       if (!autoTest || !autoPush) {
         setError('批量处理前请开启自动测试与自动提交推送。')
         return
@@ -484,18 +516,36 @@ export function createConflictAgent(React, glass, Choice, request, githubRequest
       setBatchBusy(true)
       setError('')
       try {
+        let ordered = [...selectedPulls]
+        let expectedHeads
+        if (fromInstruction) {
+          const data = await refreshPulls()
+          if (!data || currentRepo.current !== pullRepo) return
+          const planned = conflictInstructionPulls(instruction, data.pulls || [])
+          ordered = planned.map(pull => pull.number)
+          expectedHeads = Object.fromEntries(planned.map(pull => [pull.number, pull.head.sha]))
+          const scope = ordered.map(number => '#' + number).join(' → ')
+          if (!await confirm({
+            title: `${modes[mergeMode]} · ${planned.length} 条 PR`,
+            message: `${data.repository?.full_name || pullRepo} → main\n${scope}\n`
+              + '将按顺序处理冲突、验证并按需提交推送。'
+              + (mergeMode === 'auto' ? '满足条件时自动合并。' : '每条都等你验收后再合并。')
+              + (cleanupEnabled ? '合并、跳过或终止后清理空闲 PR 工作树。' : '保留 PR 工作树。')
+              + (watchNewPrs ? '持续发现后续 PR 已开启。' : ''),
+            confirmLabel: mergeMode === 'auto' ? '确认自动合并' : '开始逐条处理',
+          }) || currentRepo.current !== pullRepo || selection.current !== version) return
+        }
         await save(false)
         if (currentRepo.current !== pullRepo) return
-        const ordered = selectedPulls.filter(
-          number => pulls.some(pull => pull.number === number)
-        )
         const result = await request('/conflict-agents/batches', {
           method: 'POST',
           body: JSON.stringify({
             repo: pullRepo,
             pr_numbers: ordered,
             merge_mode: mergeMode,
-            instruction: batchInstruction.trim(),
+            instruction,
+            expected_heads: expectedHeads,
+            auto_cleanup_worktree: cleanupEnabled,
             cli_id: cli,
             provider_mode: currentProvider?.mode || currentProvider?.provider_mode || 'official',
             provider_id: provider,
@@ -508,6 +558,7 @@ export function createConflictAgent(React, glass, Choice, request, githubRequest
         if (currentRepo.current !== pullRepo) return refresh()
         setSelectedPulls([])
         setBatchInstruction('')
+        setBatchCleanup(null)
         setMergeMode('manual')
         setWatchNewPrs(false)
         setParallelPrepare(false)
@@ -527,14 +578,17 @@ export function createConflictAgent(React, glass, Choice, request, githubRequest
       if (batchBusy || merging || !actions[batch.status]?.includes(action)) return
       if (action === 'terminate' && !await confirm({
         title: '终止整个批次',
-        message: '终止整个批次？已完成的处理将保留。',
+        message: '终止整个批次？' + (batch.auto_cleanup_worktree
+          ? '将清理空闲的 PR 工作树。仅撤销与验证快照完全一致的未完成合并，保留分支和恢复引用。'
+          : '保留工作树，之后可单独清理。'),
         confirmLabel: '终止批次',
         cancelLabel: '取消',
         danger: true,
       })) return
       if (action === 'skip' && !await confirm({
         title: '跳过当前 PR',
-        message: `跳过当前 PR #${detail.pr_number} 并继续批次？`,
+        message: `跳过当前 PR #${detail.pr_number} 并继续批次？`
+          + (batch.auto_cleanup_worktree ? '将尝试清理该 PR 的干净工作树，保留分支和提交。' : ''),
         confirmLabel: '跳过',
         cancelLabel: '取消',
       })) return
@@ -674,16 +728,21 @@ export function createConflictAgent(React, glass, Choice, request, githubRequest
       }
     }
     const complete = async force => {
+      if (sessionMaintenance) return
       const version = selection.current
+      setSessionMaintenance({id: detail.id, action: 'cleanup'})
+      setError('')
       try {
-        const result = packSession(await request(
+        await request(
           `/conflict-agents/sessions/${encodeURIComponent(detail.id)}/complete`,
           {method: 'POST', body: JSON.stringify({force})}
-        ))
-        if (version === selection.current) setDetail(result)
+        )
+        if (version === selection.current) await load(detail.id)
         await refresh()
       } catch (problem) {
         setError(problem.message)
+      } finally {
+        setSessionMaintenance(null)
       }
     }
     const archive = async restore => {
@@ -889,9 +948,9 @@ export function createConflictAgent(React, glass, Choice, request, githubRequest
       : prDialogMatchesSession
         ? '请先完成当前冲突处理、测试和推送，再从冲突会话中验收合并。'
         : '请从对应的冲突处理会话完成测试和推送后，再验收合并。'
-    const canComplete = detail && !running(detail.status) && !detail.worktree_deleted
+    const canComplete = detail?.worktree_path && !running(detail.status) && !detail.worktree_deleted
       && (detail.source_kind !== 'github_pr'
-        || detail.pr_state === 'merged' || detail.status === 'merged_cleaned')
+        || detail.pr_state === 'merged' || detail.status === 'skipped' || batch?.status === 'terminated')
     const other = batch?.current_session_id && batch.current_session_id !== selectedId
     const batchBlocked = batch && (other || !['waiting_acceptance', 'failed'].includes(batch.status))
     const sessionPending = sessionMaintenance && sessionMaintenance.id === detail?.id
@@ -924,7 +983,7 @@ export function createConflictAgent(React, glass, Choice, request, githubRequest
       h('header', {className: 'ca-heading'},
         h('div', {className: 'ca-heading-copy'},
           h('h1', null, '冲突合并 Agent'),
-          h('p', null, '同步远端 PR，批量解决冲突，逐条验收合并。')),
+          h('p', null, '逐条处理 PR 冲突，验证后人工验收或自动合并到 main。')),
         h('div', {className: 'ca-actions'},
           [['config', '执行器配置'], ['pulls', '远端 PR']].map(([id, label]) =>
             h(Button, {key: id, type: 'button', size: 'sm',
@@ -1063,17 +1122,27 @@ export function createConflictAgent(React, glass, Choice, request, githubRequest
             h('input', {type: 'checkbox', checked: parallelPrepare,
               disabled: batchBusy, onChange: event => setParallelPrepare(event.target.checked)}),
             '并行准备 PR 工作树'),
-          selectedPulls.length > 0 && h('input', {
-            className: 'ca-batch-instruction', value: batchInstruction,
-            'aria-label': '批次补充说明', placeholder: '批次补充说明（可选）',
+          h('label', {className: 'ca-batch-option'},
+            h('input', {type: 'checkbox', checked: cleanupEnabled,
+              disabled: batchBusy, onChange: event => setBatchCleanup(event.target.checked)}),
+            '合并、跳过或终止后清理 PR 工作树'),
+          h('input', {
+            className: 'ca-batch-instruction', value: batchInstruction, disabled: batchBusy,
+            'aria-label': '批次补充说明', placeholder: selectedPulls.length ? '批次补充说明（可选）'
+              : '依次合并 PR 到 main，注意处理冲突',
             onChange: event => setBatchInstruction(event.target.value),
+            onKeyDown: event => {
+              if (event.key !== 'Enter' || event.nativeEvent?.isComposing || event.keyCode === 229) return
+              event.preventDefault()
+              startBatch()
+            },
           }),
           h(Button, {
             type: 'button', variant: 'filled',
-            disabled: !pullRepo || (!selectedPulls.length && !watchNewPrs)
-              || batchBusy || !autoTest || !autoPush,
+            disabled: !pullRepo || (!selectedPulls.length && !watchNewPrs && !batchInstruction.trim())
+              || batchBusy || pullBusy || !autoTest || !autoPush,
             onClick: startBatch,
-          }, batchBusy ? '处理中…' : '开始批量处理')),
+          }, batchBusy ? '处理中…' : !selectedPulls.length && batchInstruction.trim() ? '预览处理范围' : '开始批量处理')),
         h('p', {className: 'ca-mode-hint'}, !autoTest || !autoPush
           ? '请在执行器配置中开启自动测试和自动提交推送。'
           : mergeMode === 'auto'
@@ -1182,7 +1251,8 @@ export function createConflictAgent(React, glass, Choice, request, githubRequest
                     : ['pending', 'queued', 'draft', 'ready', 'skipped'].includes(row.status) ? '未记录冲突' : '无冲突'),
                   h('span', null, row.test_result || '暂无测试结果'),
                   row.last_error && h('span', {className: 'ca-state-failed'},
-                    '失败原因 · ', row.last_error))
+                    '失败原因 · ', row.last_error),
+                  row.cleanup_reason && h('span', {className: 'ca-state-failed'}, '工作树保留 · ', row.cleanup_reason))
               }))),
           h('div', {className: 'ca-summary'},
             h('div', {className: 'ca-title'},
@@ -1304,6 +1374,8 @@ export function createConflictAgent(React, glass, Choice, request, githubRequest
                 ? `PR 已合并${detail.worktree_deleted ? '，工作树已清理' : ''}。`
                 : '本地冲突处理已完成。请查看 Agent 回复和执行记录。'),
           detail.status === 'cancelled' && h('p', {className: 'ca-notice', role: 'status'}, '已停止冲突处理。'),
+          detail.cleanup_reason && h('p', {className: 'ca-notice', role: 'status'},
+            '工作树清理受阻 · ', detail.cleanup_reason),
           detail.status === 'failed' && detail.last_error && (!needsHelp || diagnostic !== detail.last_error)
             && h('div', {className: 'ca-error-card', role: 'alert'},
             h('strong', null, '执行失败'),
@@ -1370,19 +1442,20 @@ export function createConflictAgent(React, glass, Choice, request, githubRequest
               deleteConversation(false)
             }}, sessionPending === 'delete' ? '删除中…' : '删除对话'),
             canComplete && h(Button, {
-              type: 'button',
+              type: 'button', disabled: !!sessionPending,
               onClick: async () => {
                 if (!await confirm({
                   title: '核对并清理工作树',
-                  message: '核对远端合并状态并清理工作树 ' + detail.worktree_path
-                    + '？分支和提交将保留。',
+                  message: '确认清理工作树 ' + detail.worktree_path
+                    + '？分支和提交将保留。未完成的合并仅在与验证快照完全一致时撤销。',
                   confirmLabel: '核对并清理',
                   cancelLabel: '取消',
                   danger: true,
                 })) return
                 complete(false)
               },
-            }, detail.source_kind === 'github_pr' ? '核对远端合并并清理工作树' : '核对已完成并清理工作树'))),
+            }, sessionPending === 'cleanup' ? '清理中…' : detail.cleanup_reason ? '重试清理工作树'
+              : detail.source_kind === 'github_pr' ? '清理 PR 工作树' : '核对已完成并清理工作树'))),
         confirmDialog))
   }
 }

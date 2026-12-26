@@ -129,6 +129,8 @@ async function check() {
     await page.getByText(/正在运行回归$/).filter({hasText: '命令'}).click()
     await page.getByText('pytest -q', {exact: true}).waitFor()
     assert.equal(submissions, 1)
+    session.live = {text: '正在核对两个分支的搜索逻辑', phase: '分析并处理冲突', updated: new Date().toISOString()}
+    await page.getByText('正在核对两个分支的搜索逻辑', {exact: true}).waitFor()
 
     await page.setViewportSize({width: 390, height: 844})
     await page.waitForTimeout(100)
@@ -142,11 +144,13 @@ async function check() {
     await page.locator('.fp-brand').click()
     await page.getByRole('heading', {name: '冲突合并 Agent'}).waitFor({state: 'detached'})
     session.status = 'awaiting_acceptance'
+    delete session.live
     messages.push({id: 'message-2', role: 'assistant', content: '已解决冲突，回归通过'})
     assert.equal(accepts, 0)
     const notice = page.getByRole('button', {name: 'PR #57 待验收 · 查看结果'})
     await notice.click()
     await page.getByText('已解决冲突，回归通过', {exact: true}).waitFor()
+    assert.equal(await page.getByText('正在核对两个分支的搜索逻辑').count(), 0)
     assert.equal(await page.getByRole('link', {name: '查看 PR #57'}).getAttribute('href'), session.pr_url)
     await page.getByRole('button', {name: '验收通过并合并 PR'}).click()
     await page.getByRole('button', {name: '确认合并', exact: true}).click()

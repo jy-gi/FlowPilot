@@ -5,6 +5,7 @@ import {readFileSync} from 'node:fs'
 import {
   createConflictAgent,
   conflictCandidateUrl,
+  conflictInstructionPulls,
   conflictPathHint,
   conflictStageLabel,
   conflictStatusLabel,
@@ -13,7 +14,7 @@ import {
   conflictWorktreeState,
   prHeadLabel,
 } from './dist/conflict-agent.js'
-import {conflictReviewable, conflictReviewQueue, createConflictFeedback} from './dist/conflict-chat.js'
+import {conflictProgress, conflictReviewable, conflictReviewQueue, createConflictFeedback} from './dist/conflict-chat.js'
 
 // Drive component callbacks with persistent hook slots, without a browser or network.
 function batchPage(request, initialSessionId, projectRepo = 'D:/项目 A', sessionList = []) {
@@ -129,6 +130,61 @@ test('批次创建默认逐条验收，自动合并仅对本次生效', async t 
   }
   await page.draw()
   assert.equal(page.input('manual').checked, true)
+})
+
+test('一句话只预览当前项目开放的 main PR，保留指定顺序并拒绝不明确的范围', () => {
+  const pulls = [8, 7, 9, 10].map(number => ({
+    number, state: 'open', base: {ref: number === 9 ? 'dev' : 'main'}, head: {sha: String(number)}, draft: number === 10,
+  }))
+  const planned = instruction => conflictInstructionPulls(instruction, pulls).map(pull => pull.number)
+  assert.deepEqual(planned('依次 merge PR 到 main 注意处理冲突'), [7, 8])
+  assert.deepEqual(planned('合并 PR 8、#7、#8 到 main'), [8, 7])
+  for (const instruction of ['PR #9', '#10', '合并 PR #8、7', '除了 #7', '看一下有哪些 PR']) {
+    assert.throws(() => planned(instruction))
+  }
+})
+
+test('一句话发起先确认范围，模式由控件决定，取消不会提交', async t => {
+  t.mock.timers.enable({apis: ['setTimeout']})
+  const sent = []
+  const page = batchPage((path, options) => {
+    if (path.startsWith('/conflict-agents/pulls')) return {pulls: [
+      {number: 7, state: 'open', base: {ref: 'main'}, head: {sha: 'head-7'}},
+    ]}
+    assert.equal(path, '/conflict-agents/batches')
+    sent.push(JSON.parse(options.body))
+    return {}
+  })
+  t.after(page.close)
+  await page.draw()
+  const instruction = '依次合并 PR 到 main，注意处理冲突'
+  page.nodes().find(node => node.props?.['aria-label'] === '批次补充说明').props.onChange({target: {value: instruction}})
+  await page.draw()
+  for (const cancel of [true, false]) {
+    const pending = page.button('预览处理范围').onClick()
+    await page.draw()
+    const dialog = page.nodes().find(node => node.props?.open && node.props?.onConfirm)
+    assert.match(dialog.props.message, /main.*#7.*验收/s)
+    assert.equal(sent.length, 0)
+    if (cancel) dialog.props.onCancel()
+    else dialog.props.onConfirm()
+    await pending
+    await page.draw()
+  }
+  assert.equal(sent[0].merge_mode, 'manual')
+  assert.deepEqual(sent[0].pr_numbers, [7])
+  assert.deepEqual(sent[0].expected_heads, {7: 'head-7'})
+  assert.equal(sent[0].instruction, instruction)
+})
+
+test('运行反馈区分 CLI 静默、测试基线对照和已结束状态', () => {
+  const session = {status: 'running', live: {phase: '修复新增测试失败', updated: '2026-12-26T00:00:00Z'}}
+  assert.match(conflictProgress(session, Date.parse('2026-12-26T00:05:01Z')), /修复新增测试失败.*5 分 1 秒没有新输出/)
+  session.status = 'cancelled'
+  assert.equal(conflictProgress(session), '')
+  const tests = [{status: 'failed', file: 'case.py', comparison: {status: 'running', completed_cases: 3}}]
+  assert.match(conflictProgress({status: 'running', triage: {tests}}), /对照 main case.py.*3 个用例/)
+  assert.equal(conflictWorktreeState({cleanup_state: 'blocked', cleanup_reason: 'notes.txt'}).label, '清理受阻')
 })
 
 test('批次控制按状态开放，保留错误和摘要，重试后切换到返回会话', async t => {

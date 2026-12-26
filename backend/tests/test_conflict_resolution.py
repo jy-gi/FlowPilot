@@ -1419,6 +1419,77 @@ def test_cleanup_refuses_untracked_files_after_merge(tmp_path, monkeypatch, requ
     assert reply.json()["session"]["pr_state"] == "merged"
     assert not reply.json()["merge"]["worktree_cleanup"]["deleted"]
     assert (worktree / "notes.txt").read_text(encoding="utf-8") == "keep"
+    url = f"/api/workbench/conflict-agents/sessions/{session['id']}"
+    detail = client.get(url).json()
+    assert detail["session"]["cleanup_state"] == "blocked"
+    assert "notes.txt" in detail["session"]["cleanup_reason"]
+    assert any("notes.txt" in item["detail"] for item in detail["events"])
+    (worktree / "notes.txt").rename(tmp_path / "saved.txt")
+    retried = client.post(url + "/complete", json={}).json()["session"]
+    assert retried["cleanup_state"] == "deleted" and not retried["cleanup_reason"]
+    assert not worktree.exists() and (tmp_path / "saved.txt").is_file()
+    assert client.post(url + "/complete", json={}).json()["session"]["recovery_ref"] == retried["recovery_ref"]
+
+
+def test_terminate_cleanup_preserves_new_edits_then_retries_recorded_merge(tmp_path):
+    client = _client(tmp_path)
+    root, wt = _repo(tmp_path)
+    _git(wt, "branch", "-m", "conflict/pr-228")
+    _advance_base(root)
+    sid = str(uuid4())
+    api = "/api/workbench/conflict-agents"
+    report = conflict_agent.triage.prepare({"worktree_path": str(wt)})
+    git = conflict_agent.triage._git
+    report["tree"] = git(wt, "write-tree").strip()
+    with client.app.state.connect() as conn:
+        conflict_agent._init(conn)
+        conn.execute("""INSERT INTO wb_conflict_batch
+            (id,repo_root,status,current_session_id,auto_cleanup_worktree,created,updated)
+            VALUES('b',?,'failed',?,1,'','')""", (str(root), sid))
+        conn.execute("""INSERT INTO wb_conflict_session
+            (id,requirement_id,source_kind,batch_id,branch,worktree_path,repo_root,
+             pr_number,pr_head_sha,status,created,updated)
+            VALUES(?,'r','github_pr','b','conflict/pr-228',?,?,228,?,'failed','','')""",
+            (sid, str(wt), str(root), report["head"]))
+        conflict_agent.triage.save(conn, sid, report)
+    readme = wt / "README.md"
+    staged = readme.read_bytes()
+    readme.write_text("user edit", encoding="utf-8")
+    _git(wt, "add", "README.md")
+    client.post(api + "/batches/b/terminate").raise_for_status()
+    assert readme.read_text() == "user edit"
+    assert git(wt, "rev-parse", "MERGE_HEAD").strip() == report["base"]
+    url = f"{api}/sessions/{sid}/complete"
+    readme.write_bytes(staged)
+    _git(wt, "add", "README.md")
+    readme.write_text("unstaged", encoding="utf-8")
+    assert not client.post(url, json={}).json()["worktree_cleanup"]["deleted"]
+    assert readme.read_text() == "unstaged"
+    readme.write_bytes(staged)
+    result = client.post(url, json={}).json()["worktree_cleanup"]
+    assert result["deleted"] and not wt.exists(), result
+    assert git(root, "rev-parse", result["recovery_ref"]).strip() == report["head"]
+    assert git(root, "rev-parse", "refs/flowpilot/recover/trees/" + report["tree"]).strip() == report["tree"]
+
+
+def test_conflict_cleanup_only_removes_its_missing_registration(tmp_path):
+    client = _client(tmp_path)
+    root, worktree = _repo(tmp_path)
+    req_id = _requirement(client, root, worktree)
+    session = client.post(f"/api/workbench/conflict-agents/from-requirement/{req_id}").json()["session"]
+    other = tmp_path / "other"
+    _git(root, "worktree", "add", "-b", "other", str(other), "main")
+    worktree.rename(tmp_path / "saved")
+    other.rename(tmp_path / "other-saved")
+    with client.app.state.connect() as conn:
+        conn.execute("UPDATE wb_conflict_session SET status='completed',pr_state='merged' WHERE id=?", (session["id"],))
+        conn.commit()
+    response = client.post(f"/api/workbench/conflict-agents/sessions/{session['id']}/complete", json={})
+    result = response.json()["worktree_cleanup"]
+    assert result["deleted"], result
+    assert conflict_agent.git_tree._run(root, ["rev-parse", "--verify", result["recovery_ref"]]).returncode == 0
+    branches = [item["branch"] for item in conflict_agent.git_tree._worktrees(root, include_status=False)]
+    assert "other" in branches and session["branch"] not in branches
 
 
 def test_conflict_run_rejects_changed_branch_and_local_edits(tmp_path):

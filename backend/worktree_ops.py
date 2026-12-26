@@ -441,9 +441,9 @@ def _run_removal_pipeline(
             return {"path": str(target), "branch": job.branch, "worktree_state": state, "recovered": True}
 
         if partial == "git_only":
-            # Directory is already absent; only prune Git registration.
             _enter_physical_phase(job, "pruning")
-            git_tree._run(base, ["worktree", "prune"], check=False, timeout=30)
+            with git_tree._repo_lock(git_tree._repo_key(base)):
+                git_tree._run(base, ["worktree", "remove", str(target)], timeout=30)
             after_state = inspect_worktree_state(base, target)
             with job.lock:
                 job.worktree_state = after_state
@@ -556,7 +556,7 @@ def _run_removal_pipeline(
         elif after_state["git_registered"] and not after_state["dir_exists"]:
             _set_phase(job, "pruning")
             with git_tree._repo_lock(git_tree._repo_key(base)):
-                git_tree._run(base, ["worktree", "prune"], check=False, timeout=30)
+                git_tree._run(base, ["worktree", "remove", str(target)], timeout=30)
             after_state = inspect_worktree_state(base, target)
         elif after_state["dir_exists"] and after_state["git_registered"]:
             if target.is_dir() and (target / ".git").exists():

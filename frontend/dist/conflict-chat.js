@@ -1,6 +1,31 @@
 import {createAgentReply} from './agent-reply.js'
 export const conflictRunning = status => status === 'queued' || status === 'running'
 
+export function conflictProgress(session, now = Date.now()) {
+  if (!conflictRunning(session.status)) return ''
+  if (session.status === 'queued') return '已进入执行队列'
+  const live = session.live
+  if (live) {
+    const seconds = Math.max(0, Math.floor((now - Date.parse(live.updated)) / 1000))
+    return [live.phase, live.activity, !live.text && '等待 Agent 返回文字',
+      seconds >= 30 && `已 ${Math.floor(seconds / 60)} 分 ${seconds % 60} 秒没有新输出`,
+    ].filter(Boolean).join(' · ')
+  }
+  const tests = session.triage?.tests || []
+  const active = tests.filter(test => test.status === 'running' || test.comparison?.status === 'running')
+  if (active.length) {
+    const finished = tests.filter(test => !['running', 'pending'].includes(test.status)).length
+    return `已完成 ${finished}/${tests.length} 项 · ` + active.map(test => {
+      const comparing = test.comparison?.status === 'running'
+      const run = comparing ? test.comparison : test
+      return (comparing ? '对照 main ' : '正在验证 ') + test.file
+        + (run.completed_cases ? `（已执行 ${run.completed_cases} 个用例）` : '')
+    }).join('、')
+  }
+  const last = session.events.at(-1)
+  return last?.title || '正在处理冲突'
+}
+
 export function conflictLive(session) {
   if (!session || session.archived) return false
   return ['queued', 'running', 'awaiting_acceptance', 'failed', 'paused', 'cancelling']
@@ -118,17 +143,19 @@ export function createConflictChat(React, {Button}) {
     const visible = messages.filter(message => {
       if (message.role !== 'system' || !message.metadata) return true
       const meta = typeof message.metadata === 'string' ? JSON.parse(message.metadata) : message.metadata
-      if (!['pr_context_injected', 'awaiting_acceptance'].includes(meta.event)) return true
+      if (meta.event !== 'pr_context_injected') return true
       history.push(message)
       return false
     })
     const running = conflictRunning(session.status)
+    const live = running && session.live
+    const progress = conflictProgress(session)
     const disabled = busy || stopping || (blocked && !running) || session.pr_state === 'merged'
       || session.status === 'merged_cleaned'
     const canSubmit = !disabled && (!running || Boolean(draft.trim()))
     useEffect(() => {
       if (follow.current) stream.current.scrollTop = stream.current.scrollHeight
-    }, [messages.at(-1)?.id, pending.at(-1)?.id, last?.id, session.status])
+    }, [messages.at(-1)?.id, pending.at(-1)?.id, last?.id, session.status, live?.updated])
 
     return h('section', {className: 'ma-panel ma-chat-panel ca-chat', 'aria-label': '冲突处理对话'},
       h('div', {className: 'ma-panel-head'}, h('strong', null, '冲突处理对话')),
@@ -146,6 +173,10 @@ export function createConflictChat(React, {Button}) {
       message.role === 'assistant'
         ? h(AgentReply, {text: message.content})
         : h('div', {className: 'ma-message-body'}, messageBody(message)))),
+      live?.text && h('article', {className: 'ma-message ma-message-assistant', 'aria-live': 'polite'},
+        h('div', {className: 'ma-message-head'},
+          h('strong', null, '冲突合并 Agent · 处理中')),
+        h(AgentReply, {text: live.text})),
       ...pending.map(message => h('article', {
         key: 'pending-' + message.id, className: 'ma-message ma-message-user ca-pending-message',
       },
@@ -177,8 +208,7 @@ export function createConflictChat(React, {Button}) {
       running && h('div', {className: 'ma-thinking ma-live', role: 'status'},
         h('i', null), h('i', null), h('i', null),
         h('span', null, stopping ? '正在停止执行…'
-          : session.status === 'queued' ? '已进入执行队列'
-            : [session.cli_id, session.model, last?.title || '正在处理冲突'].filter(Boolean).join(' · '))),
+          : [session.cli_id, session.model, progress].filter(Boolean).join(' · '))),
       h('textarea', {
         rows: 2, value: draft, disabled, 'aria-label': '给冲突合并 Agent 补充说明',
         placeholder: running

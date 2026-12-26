@@ -2,6 +2,7 @@
 .ca-chat .ca-thread { min-height: 8rem; max-height: min(48vh, 32rem) }
 .ca-chat .ma-composer textarea { margin: 0 }
 .ca-chat .ma-message time { font-variant-numeric: tabular-nums }
+.ca-chat .ma-live span { white-space: normal; overflow-wrap: anywhere; line-height: 1.5 }
 .ca-chat .ma-message-system { color: #375775; border-color: #d4e2ef; background: #f1f7fc }
 .ca-chat-log { flex-shrink: 0; margin-block: 0; font-size: 13px }
 .ca-chat-log summary { cursor: pointer }
