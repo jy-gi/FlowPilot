@@ -102,6 +102,7 @@ def init_scheduler_tables(db_path: Path):
             attempt_id TEXT NOT NULL DEFAULT '',
             repository_id TEXT NOT NULL,
             exclusive_write INTEGER NOT NULL DEFAULT 0,
+            lock_key TEXT NOT NULL DEFAULT '',
             status TEXT NOT NULL,
             wait_reason TEXT NOT NULL DEFAULT '',
             lease TEXT NOT NULL DEFAULT '',
@@ -125,8 +126,13 @@ def init_scheduler_tables(db_path: Path):
             conn.execute(
                 "ALTER TABLE wb_queue ADD COLUMN pid_created INTEGER NOT NULL DEFAULT 0"
             )
+        if "lock_key" not in queue_columns:
+            conn.execute(
+                "ALTER TABLE wb_queue ADD COLUMN lock_key TEXT NOT NULL DEFAULT ''"
+            )
         conn.execute("CREATE INDEX IF NOT EXISTS wb_queue_status_idx ON wb_queue(status, created);")
         conn.execute("CREATE INDEX IF NOT EXISTS wb_queue_repo_idx ON wb_queue(repository_id, status);")
+        conn.execute("CREATE INDEX IF NOT EXISTS wb_queue_lock_idx ON wb_queue(lock_key, status);")
         conn.commit()
 
 
@@ -589,7 +595,7 @@ class WorkbenchScheduler:
                 row = conn.execute(
                     """
                     SELECT * FROM wb_queue 
-                    WHERE kind=? AND item_id=? AND status IN ('queued', 'running', 'cancelling')
+                    WHERE kind=? AND item_id=? AND status IN ('queued', 'paused', 'running', 'cancelling')
                     ORDER BY created DESC LIMIT 1
                     """,
                     (kind, item_id)
@@ -599,7 +605,7 @@ class WorkbenchScheduler:
                     row = conn.execute(
                         """
                         SELECT * FROM wb_queue 
-                        WHERE id=? AND status IN ('queued', 'running', 'cancelling')
+                        WHERE id=? AND status IN ('queued', 'paused', 'running', 'cancelling')
                         """,
                         (item_id,)
                     ).fetchone()
@@ -610,7 +616,7 @@ class WorkbenchScheduler:
                 status = row["status"]
                 now_str = datetime.now(timezone.utc).isoformat()
 
-                if status == "queued":
+                if status in ("queued", "paused"):
                     conn.execute(
                         """
                         UPDATE wb_queue 
@@ -722,6 +728,7 @@ class WorkbenchScheduler:
         queue_id: str = "",
         attempt_id: str = "",
         exclusive_write: bool = False,
+        lock_key: str = "",
         request_id: str = "",
         cancel_reliable: bool = True,
         summary: str = "",
@@ -754,12 +761,13 @@ class WorkbenchScheduler:
                     conn.execute(
                         """
                         INSERT INTO wb_queue (
-                            id, kind, item_id, attempt_id, repository_id, exclusive_write,
+                            id, kind, item_id, attempt_id, repository_id, exclusive_write, lock_key,
                             status, wait_reason, lease, cancel_reliable, created, summary, request_id
-                        ) VALUES (?, ?, ?, ?, ?, ?, 'queued', '', '', ?, ?, ?, ?)
+                        ) VALUES (?, ?, ?, ?, ?, ?, ?, 'queued', '', '', ?, ?, ?, ?)
                         """,
                         (
                             queue_id, kind, item_id, attempt_id, repository_id, exclusive_int,
+                            str(lock_key or "").strip(),
                             cancel_rel_int, created_str, summary, request_id
                         )
                     )
@@ -941,7 +949,7 @@ class WorkbenchScheduler:
                 uncertain_repos = set(
                     row["repository_id"] for row in conn.execute(
                         "SELECT DISTINCT repository_id FROM wb_queue "
-                        "WHERE status IN ('cancel_uncertain', 'uncertain')"
+                        "WHERE lock_key='' AND status IN ('cancel_uncertain', 'uncertain')"
                     ).fetchall()
                 )
 
@@ -953,9 +961,32 @@ class WorkbenchScheduler:
 
                 active_write_repos = set(
                     row["repository_id"] for row in conn.execute(
-                        "SELECT DISTINCT repository_id FROM wb_queue WHERE exclusive_write=1 AND status IN ('running', 'cancelling', 'cancel_uncertain', 'uncertain')"
+                        "SELECT DISTINCT repository_id FROM wb_queue "
+                        "WHERE lock_key='' AND exclusive_write=1 "
+                        "AND status IN ('running', 'cancelling', 'cancel_uncertain', 'uncertain')"
                     ).fetchall()
                 )
+                active_workspaces: dict[str, dict[str, int]] = {}
+                for row in conn.execute(
+                    "SELECT lock_key, exclusive_write, status FROM wb_queue "
+                    "WHERE lock_key!='' "
+                    "AND status IN ('running', 'cancelling', 'cancel_uncertain', 'uncertain')"
+                ):
+                    state = active_workspaces.setdefault(
+                        row["lock_key"], {"readers": 0, "writer": 0, "uncertain": 0},
+                    )
+                    if row["status"] in ("cancel_uncertain", "uncertain"):
+                        state["uncertain"] += 1
+                    elif row["exclusive_write"] == 1:
+                        state["writer"] += 1
+                    else:
+                        state["readers"] += 1
+                queued_writer_keys = {
+                    row["lock_key"] for row in conn.execute(
+                        "SELECT DISTINCT lock_key FROM wb_queue "
+                        "WHERE status='queued' AND exclusive_write=1 AND lock_key!=''"
+                    ).fetchall()
+                }
 
                 queued_items = conn.execute(
                     "SELECT * FROM wb_queue WHERE status='queued' ORDER BY created ASC"
@@ -973,9 +1004,22 @@ class WorkbenchScheduler:
                     q_id = item["id"]
                     repo_id = item["repository_id"]
                     is_exclusive = item["exclusive_write"] == 1
+                    lock_key = str(item["lock_key"] or "")
 
                     wait_reason = ""
-                    if repo_id in uncertain_repos or (is_exclusive and repo_id in active_write_repos):
+                    if lock_key:
+                        state = active_workspaces.get(
+                            lock_key, {"readers": 0, "writer": 0, "uncertain": 0},
+                        )
+                        if state["uncertain"]:
+                            wait_reason = "同一工作区存在无法确认停止的写任务，暂不释放写锁"
+                        elif is_exclusive and (state["writer"] or state["readers"]):
+                            wait_reason = "同一工作区存在活跃读写任务，写任务等待独占执行"
+                        elif not is_exclusive and state["writer"]:
+                            wait_reason = "同一工作区存在活跃写任务，等待其完成"
+                        elif not is_exclusive and lock_key in queued_writer_keys:
+                            wait_reason = "同一工作区有先入队写任务，暂不插入新的只读任务"
+                    elif repo_id in uncertain_repos or (is_exclusive and repo_id in active_write_repos):
                         if repo_id in uncertain_repos:
                             wait_reason = "同仓库存在无法确认停止的写任务（cancel_uncertain），暂不释放写锁"
                         else:
@@ -1026,7 +1070,15 @@ class WorkbenchScheduler:
                         raise
 
                     running_count += 1
-                    if is_exclusive:
+                    if lock_key:
+                        state = active_workspaces.setdefault(
+                            lock_key, {"readers": 0, "writer": 0, "uncertain": 0},
+                        )
+                        if is_exclusive:
+                            state["writer"] += 1
+                        else:
+                            state["readers"] += 1
+                    elif is_exclusive:
                         active_write_repos.add(repo_id)
 
                     def make_wrapper(qid, run_fn, sched, kind, item_id):
@@ -1152,7 +1204,14 @@ class WorkbenchScheduler:
                         conn.commit()
                         if updated.rowcount:
                             running_count -= 1
-                            if is_exclusive:
+                            if lock_key:
+                                state = active_workspaces.get(lock_key)
+                                if state:
+                                    if is_exclusive:
+                                        state["writer"] = max(0, state["writer"] - 1)
+                                    else:
+                                        state["readers"] = max(0, state["readers"] - 1)
+                            elif is_exclusive:
                                 active_write_repos.discard(repo_id)
                             self._notify_terminal(kind=item["kind"], item_id=item["item_id"],
                                                   queue_id=q_id, status="failed", error=error)

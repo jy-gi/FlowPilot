@@ -1979,7 +1979,7 @@ def _fake_dispatch_create(created):
     return create
 
 
-def test_code_subtask_records_real_isolated_facts_and_returns_diff(tmp_path, monkeypatch):
+def test_code_subtask_records_shared_worktree_facts_and_returns_diff(tmp_path, monkeypatch):
     client, _ = setup_session(tmp_path, monkeypatch)
     connect = client.app.state.connect
     root, parent_worktree, branch = repo_with_worktree(tmp_path)
@@ -2029,8 +2029,9 @@ def test_code_subtask_records_real_isolated_facts_and_returns_diff(tmp_path, mon
     assert task["status"] == "done"
     assert task["status_label"] == "执行器已返回"
     assert workspace.is_dir()
-    assert workspace != parent_worktree
-    assert facts["workspace_isolated"] is True
+    assert workspace == parent_worktree
+    assert (parent_worktree / "note.txt").read_text(encoding="utf-8") == "hello from child\n"
+    assert facts["workspace_isolated"] is False
     assert facts["workspace_changed"] is True
     assert facts["exit_code"] == 0
     assert {"path": "note.txt", "status": "A"} in facts["file_changes"]
@@ -2081,7 +2082,7 @@ def test_list_tasks_returns_explicit_old_task_beyond_recent_window(tmp_path, mon
     assert [task["task_id"] for task in listed["tasks"]] == ["task-oldest"]
 
 
-def test_write_subtasks_receive_distinct_isolated_worktrees(tmp_path, monkeypatch):
+def test_serial_write_subtasks_share_parent_worktree_and_keep_changes(tmp_path, monkeypatch):
     client, _ = setup_session(tmp_path, monkeypatch)
     connect = client.app.state.connect
     root, parent_worktree, branch = repo_with_worktree(tmp_path)
@@ -2091,23 +2092,122 @@ def test_write_subtasks_receive_distinct_isolated_worktrees(tmp_path, monkeypatc
             (str(root), str(parent_worktree), branch),
         )
         conn.commit()
-        agent = dict(conn.execute(
-            "SELECT * FROM wb_main_agent WHERE id='agent'",
-        ).fetchone())
-    first_path, first_base = main_agents._new_subtask_workspace(
-        connect, agent, "task-isolated-a",
+    _insert_execution_task(
+        connect, "task-shared-a", status="queued", permission="code",
+        instruction="创建 first.txt", scope="first.txt",
     )
-    second_path, second_base = main_agents._new_subtask_workspace(
-        connect, agent, "task-isolated-b",
+    _insert_execution_task(
+        connect, "task-shared-b", status="queued", permission="code",
+        instruction="读取 first.txt 并创建 second.txt", scope="second.txt",
     )
-    assert first_path != second_path
-    assert Path(first_path).is_dir()
-    assert Path(second_path).is_dir()
-    assert (Path(first_path) / ".git").exists()
-    assert (Path(second_path) / ".git").exists()
-    assert first_base == second_base
-    assert main_agents._workspace_changes_since_base(first_path, first_base) == []
-    assert main_agents._workspace_changes_since_base(second_path, second_base) == []
+    seen = []
+    prompts = []
+
+    def fake_harness(**kwargs):
+        workspace = Path(kwargs["worktree_path"])
+        seen.append(workspace)
+        prompts.append(kwargs["prompt"])
+        if not (workspace / "first.txt").exists():
+            (workspace / "first.txt").write_text("first\n", encoding="utf-8")
+        else:
+            assert (workspace / "first.txt").read_text(encoding="utf-8") == "first\n"
+            (workspace / "second.txt").write_text("second\n", encoding="utf-8")
+        return SimpleNamespace(
+            ok=True, text="完成", error="", exit_code=0,
+            commands=[], file_changes=[], metadata={},
+        )
+
+    monkeypatch.setattr(main_agents.harness, "run_cli_harness", fake_harness)
+    main_agents._run_subtask(connect, "agent", "task-shared-a")
+    main_agents._run_subtask(connect, "agent", "task-shared-b")
+
+    assert seen == [parent_worktree.resolve(), parent_worktree.resolve()]
+    assert (parent_worktree / "first.txt").read_text(encoding="utf-8") == "first\n"
+    assert (parent_worktree / "second.txt").read_text(encoding="utf-8") == "second\n"
+    assert not (parent_worktree.parent / "flowpilot-subtasks").exists()
+    assert all("不执行 Commit、Push、Merge、Rebase、Reset" in prompt for prompt in prompts)
+    with connect() as conn:
+        tasks = conn.execute(
+            "SELECT worktree_path FROM wb_main_agent_task "
+            "WHERE id IN ('task-shared-a','task-shared-b')"
+        ).fetchall()
+    assert {Path(row["worktree_path"]).resolve() for row in tasks} == {
+        parent_worktree.resolve(),
+    }
+
+
+def test_failed_write_subtask_keeps_scene_and_pauses_following_writes(tmp_path, monkeypatch):
+    client, _ = setup_session(tmp_path, monkeypatch)
+    connect = client.app.state.connect
+    root, parent_worktree, branch = repo_with_worktree(tmp_path)
+    with connect() as conn:
+        conn.execute(
+            "UPDATE wb_main_agent SET repo_root=?, worktree_path=?, branch=? WHERE id='agent'",
+            (str(root), str(parent_worktree), branch),
+        )
+        conn.commit()
+    _insert_execution_task(
+        connect, "task-fails", status="queued", permission="code",
+        instruction="写入 partial.txt 后失败", scope="partial.txt",
+    )
+    _insert_execution_task(
+        connect, "task-paused-write", status="queued", permission="code",
+        instruction="继续修改", scope="next.txt",
+    )
+    _insert_execution_task(
+        connect, "task-still-readable", status="queued", permission="readonly",
+        instruction="只读检查", scope="partial.txt",
+    )
+    with connect() as conn:
+        for task_id in ("task-fails", "task-paused-write", "task-still-readable"):
+            conn.execute(
+                "INSERT INTO wb_queue("
+                "id,kind,item_id,repository_id,exclusive_write,lock_key,status,created"
+                ") VALUES(?,?,?,'repo',?,'worktree:test',?,'2026-12-26T00:00:00+00:00')",
+                (
+                    f"queue-{task_id}", "main_agent_subtask", task_id,
+                    1 if task_id != "task-still-readable" else 0,
+                    "queued",
+                ),
+            )
+        conn.commit()
+
+    def fake_harness(**kwargs):
+        (Path(kwargs["worktree_path"]) / "partial.txt").write_text(
+            "keep this work\n", encoding="utf-8",
+        )
+        return SimpleNamespace(
+            ok=False, text="", error="执行失败", exit_code=1,
+            commands=[], file_changes=[], metadata={},
+        )
+
+    monkeypatch.setattr(main_agents.harness, "run_cli_harness", fake_harness)
+    main_agents._run_subtask(connect, "agent", "task-fails")
+
+    assert (parent_worktree / "partial.txt").read_text(encoding="utf-8") == "keep this work\n"
+    with connect() as conn:
+        failed = conn.execute(
+            "SELECT status FROM wb_main_agent_task WHERE id='task-fails'",
+        ).fetchone()
+        paused = conn.execute(
+            "SELECT status,error FROM wb_main_agent_task WHERE id='task-paused-write'",
+        ).fetchone()
+        readable = conn.execute(
+            "SELECT status FROM wb_main_agent_task WHERE id='task-still-readable'",
+        ).fetchone()
+        paused_queue = conn.execute(
+            "SELECT status,wait_reason FROM wb_queue WHERE item_id='task-paused-write'",
+        ).fetchone()
+        readable_queue = conn.execute(
+            "SELECT status FROM wb_queue WHERE item_id='task-still-readable'",
+        ).fetchone()
+    assert failed["status"] == "failed"
+    assert paused["status"] == "blocked"
+    assert "前序写任务失败" in paused["error"]
+    assert readable["status"] == "queued"
+    assert paused_queue["status"] == "paused"
+    assert "检查现场" in paused_queue["wait_reason"]
+    assert readable_queue["status"] == "queued"
 
 
 def test_recover_subtask_queue_restarts_persisted_queued_task(tmp_path, monkeypatch):
@@ -2212,6 +2312,62 @@ def test_queued_subtasks_use_persistent_queue_without_blocking_or_threads(tmp_pa
         ).fetchone()
         assert task["status"] == "queued"
         assert task["queue_id"] == "queue-new"
+
+
+def test_subtask_queue_uses_shared_worktree_reader_writer_lock(tmp_path, monkeypatch):
+    client, _ = setup_session(tmp_path, monkeypatch)
+    connect = client.app.state.connect
+    parent_worktree = tmp_path / "requirement-worktree"
+    with connect() as conn:
+        conn.execute(
+            "UPDATE wb_main_agent SET worktree_path=? WHERE id='agent'",
+            (str(parent_worktree),),
+        )
+        conn.commit()
+        parent = dict(conn.execute(
+            "SELECT * FROM wb_main_agent WHERE id='agent'",
+        ).fetchone())
+    permissions = iter(["code", "readonly"])
+
+    def create(_conn, _agent, _message_id, args):
+        permission = next(permissions)
+        task_id = f"shared-{permission}"
+        return {
+            "ok": True, "task_id": task_id, "title": args["title"],
+            "permission": permission,
+        }
+
+    monkeypatch.setattr(main_agents, "_create_subtask", create)
+    queued = []
+
+    class FakeScheduler:
+        def enqueue(self, **kwargs):
+            queued.append(kwargs)
+            return {"id": f"queue-{len(queued)}"}
+
+    state = {"task_ids": []}
+    for index, permission in enumerate(("code", "readonly")):
+        result = main_agents._execute_tool(
+            connect,
+            parent,
+            "turn-lock",
+            "delegate_task",
+            json.dumps({
+                "title": f"共享任务 {permission}",
+                "instruction": f"执行 {permission} 切片",
+                "scope": f"file-{index}.txt",
+            }),
+            state,
+            wb_scheduler=FakeScheduler(),
+        )
+        assert result["ok"] is True
+
+    assert len(queued) == 2
+    assert queued[0]["lock_key"]
+    assert queued[0]["lock_key"] == queued[1]["lock_key"]
+    assert queued[0]["lock_key"].startswith("worktree:")
+    assert queued[0]["exclusive_write"] is True
+    assert queued[1]["exclusive_write"] is False
 
 
 def test_single_turn_dispatches_more_than_eight_without_session_limit(tmp_path, monkeypatch):

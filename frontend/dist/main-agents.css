@@ -1495,6 +1495,7 @@
 .ma-task-done .ma-task-status { color: #07805e; background: #e3f7f0; }
 .ma-task-failed .ma-task-status { color: #a3281c; background: #fdeceb; }
 .ma-task-running .ma-task-status { color: #1d57b8; background: #e2edff; }
+.ma-task-blocked .ma-task-status { color: #985400; background: #fff0d4; }
 
 .ma-subtask-event {
   flex: none;

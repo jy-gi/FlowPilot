@@ -800,7 +800,7 @@ def test_main_agent_delegates_subtask_dynamically_and_injects_ledger(tmp_path, m
     assert "任务路由只给主 Agent 提供可选的执行器选择提示" in main_calls[0]["developer_instructions"]
     assert "子任务拆分与整合约束" in main_calls[0]["developer_instructions"]
     assert "可独立交付的功能切片" in main_calls[0]["developer_instructions"]
-    assert "可写子任务使用独立 Worktree" in main_calls[0]["developer_instructions"]
+    assert "写子任务独占该工作区" in main_calls[0]["developer_instructions"]
     assert {"delegate_task", "wait_tasks", "list_tasks", "update_context_notes"}.issubset(
         set(main_calls[0]["tools"])
     )
@@ -2961,15 +2961,15 @@ def test_codex_cli_main_agent_routes_subtasks_and_syncs_conversation(tmp_path, m
     assert "CLI 子任务真实结果" in task["result"]
     assert child_calls[0]["executor"] == "child-cli"
     assert child_calls[0]["mode"] == "code"
-    isolated_workspace = Path(child_calls[0]["cwd"])
-    assert isolated_workspace.is_dir()
-    assert isolated_workspace != worktree
-    assert (isolated_workspace / ".git").exists()
+    child_workspace = Path(child_calls[0]["cwd"])
+    assert child_workspace.is_dir()
+    assert child_workspace == worktree.resolve()
+    assert (child_workspace / ".git").exists()
     facts = task["execution_facts"]
     assert facts["workspace_changed"] is False
-    assert facts["workspace_isolated"] is True
+    assert facts["workspace_isolated"] is False
     assert facts["exit_code"] == 0
-    assert facts["workspace_path"] == str(isolated_workspace)
+    assert Path(facts["workspace_path"]).resolve() == worktree.resolve()
 
     messages = detail["messages"]
     assert any(
@@ -4334,7 +4334,7 @@ def test_non_codex_cli_subtask_persists_commands_images_and_workspace_preview(
         "cwd": str(child_workspaces[0]),
         "mode": "code",
     }]
-    assert child_workspaces[0] != worktree.resolve()
+    assert child_workspaces[0] == worktree.resolve()
     timeline = client.get(
         f"{WORKBENCH}/main-agents/{agent['id']}/timeline",
     )
@@ -4352,11 +4352,11 @@ def test_non_codex_cli_subtask_persists_commands_images_and_workspace_preview(
     images = [event for event in events if event.get("kind") == "image"]
     assert len(images) == 1
     image_path = child_workspaces[0] / "screens" / "child.png"
-    assert Path(images[0]["data"]["path"]).resolve() == image_path
+    assert images[0]["data"]["path"] == "screens/child.png"
     assert images[0]["data"]["filename"] == "child.png"
     assert images[0]["data"]["mime"] == "image/png"
     assert images[0]["data"]["url"].startswith(
-        f"/api/workbench/main-agents/{agent['id']}/viewed-images?path="
+        f"/api/workbench/main-agents/{agent['id']}/workspace-images?path="
     )
     assert images[0]["data"]["previewable"] is True
     assert "base64" not in json.dumps(events, ensure_ascii=False)
