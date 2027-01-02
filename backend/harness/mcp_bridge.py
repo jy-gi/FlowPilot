@@ -139,6 +139,14 @@ if __name__ == "__main__":
             }
             sys.stdout.write(json.dumps(resp) + "\n")
             sys.stdout.flush()
+        elif method == "ping":
+            resp = {
+                "jsonrpc": "2.0",
+                "id": msg_id,
+                "result": {},
+            }
+            sys.stdout.write(json.dumps(resp) + "\n")
+            sys.stdout.flush()
         elif method == "tools/call":
             params = req.get("params", {})
             t_name = params.get("name")
@@ -169,6 +177,17 @@ if __name__ == "__main__":
                 "id": msg_id,
                 "result": {
                     "content": [{"type": "text", "text": result_content}]
+                },
+            }
+            sys.stdout.write(json.dumps(resp) + "\n")
+            sys.stdout.flush()
+        elif "id" in req:
+            resp = {
+                "jsonrpc": "2.0",
+                "id": msg_id,
+                "error": {
+                    "code": -32601,
+                    "message": f"Method not found: {method}",
                 },
             }
             sys.stdout.write(json.dumps(resp) + "\n")

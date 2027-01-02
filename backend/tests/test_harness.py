@@ -2,6 +2,7 @@ import json
 import os
 import sqlite3
 import subprocess
+import sys
 import threading
 import tempfile
 from pathlib import Path
@@ -549,6 +550,66 @@ def test_cli_harness_and_mcp_config(tmp_path):
         assert "CLI process crashed" in res_fail.error
     finally:
         monkeypatch_obj.undo()
+
+
+def test_mcp_bridge_rejects_unknown_requests_for_legacy_fallback(tmp_path):
+    backend_dir = Path(__file__).resolve().parents[1]
+    env = os.environ.copy()
+    env["PYTHONPATH"] = str(backend_dir)
+    messages = [
+        {
+            "jsonrpc": "2.0",
+            "id": "discover-1",
+            "method": "server/discover",
+            "params": {},
+        },
+        {
+            "jsonrpc": "2.0",
+            "id": 0,
+            "method": "initialize",
+            "params": {},
+        },
+        {"jsonrpc": "2.0", "method": "notifications/initialized"},
+        {"jsonrpc": "2.0", "method": "notifications/unknown"},
+        {"jsonrpc": "2.0", "id": 1, "method": "tools/list", "params": {}},
+        {"jsonrpc": "2.0", "id": 2, "method": "ping", "params": {}},
+        {"jsonrpc": "2.0", "id": 3, "method": "unknown/request", "params": {}},
+    ]
+    result = subprocess.run(
+        [
+            sys.executable,
+            "-P",
+            "-X",
+            "utf8",
+            "-m",
+            "harness.mcp_bridge",
+            "--db",
+            str(tmp_path / "mcp.sqlite3"),
+            "--agent-id",
+            "a1",
+            "--turn-id",
+            "m1",
+        ],
+        input="".join(json.dumps(message) + "\n" for message in messages),
+        capture_output=True,
+        text=True,
+        encoding="utf-8",
+        env=env,
+        timeout=20,
+    )
+
+    assert result.returncode == 0, result.stderr
+    responses = [json.loads(line) for line in result.stdout.splitlines()]
+    assert [response["id"] for response in responses] == [
+        "discover-1", 0, 1, 2, 3,
+    ]
+    assert responses[0]["error"]["code"] == -32601
+    assert responses[1]["result"]["serverInfo"]["name"] == "flowpilot-harness-mcp"
+    assert {tool["name"] for tool in responses[2]["result"]["tools"]} >= {
+        "delegate_task", "list_tasks", "wait_tasks",
+    }
+    assert responses[3]["result"] == {}
+    assert responses[4]["error"]["code"] == -32601
 
 
 def test_cli_harness_bind_runtime_false_uses_generic_standalone_env(tmp_path, monkeypatch):
