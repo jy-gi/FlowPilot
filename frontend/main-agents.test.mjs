@@ -191,6 +191,7 @@ test('子 Agent 事件按 task_id 聚合，主会话只保留紧凑实时进度'
   assert.equal(subtaskStatusLabel('failed'), '执行失败')
   assert.equal(subtaskStatusLabel('error'), '执行失败')
   assert.equal(subtaskStatusLabel('timeout'), '执行超时')
+  assert.equal(subtaskStatusLabel('blocked'), '已暂停')
 
   const source = readFileSync(new URL('./dist/main-agents.js', import.meta.url), 'utf8')
   const css = readFileSync(new URL('./dist/main-agents.css', import.meta.url), 'utf8')

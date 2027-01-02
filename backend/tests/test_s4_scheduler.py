@@ -26,6 +26,9 @@ def test_scheduler_config_and_migration(tmp_path: Path):
     # Verify config
     cfg = sch.get_config()
     assert cfg["max_concurrency"] == 5
+    with sqlite3.connect(db_path) as conn:
+        columns = {row[1] for row in conn.execute("PRAGMA table_info(wb_queue)")}
+    assert {"pid_created", "lock_key"} <= columns
 
     # Test set_config valid & invalid
     updated = sch.set_config(3)
@@ -35,6 +38,42 @@ def test_scheduler_config_and_migration(tmp_path: Path):
         sch.set_config(16)
     with pytest.raises(ValueError):
         sch.set_config(0)
+
+
+def test_legacy_queue_adds_pid_marker_and_workspace_lock_key(tmp_path: Path):
+    db_path = tmp_path / "legacy_queue.sqlite3"
+    with sqlite3.connect(db_path) as conn:
+        conn.execute(
+            """
+            CREATE TABLE wb_queue (
+                id TEXT PRIMARY KEY,
+                kind TEXT NOT NULL,
+                item_id TEXT NOT NULL,
+                attempt_id TEXT NOT NULL DEFAULT '',
+                repository_id TEXT NOT NULL,
+                exclusive_write INTEGER NOT NULL DEFAULT 0,
+                status TEXT NOT NULL,
+                wait_reason TEXT NOT NULL DEFAULT '',
+                lease TEXT NOT NULL DEFAULT '',
+                pid INTEGER,
+                cancel_reliable INTEGER NOT NULL DEFAULT 1,
+                cancel_requested TEXT NOT NULL DEFAULT '',
+                heartbeat TEXT NOT NULL DEFAULT '',
+                created TEXT NOT NULL,
+                started TEXT NOT NULL DEFAULT '',
+                ended TEXT NOT NULL DEFAULT '',
+                summary TEXT NOT NULL DEFAULT '',
+                error TEXT NOT NULL DEFAULT '',
+                request_id TEXT NOT NULL DEFAULT ''
+            );
+            """
+        )
+        conn.commit()
+    workers = ThreadPoolExecutor(max_workers=1)
+    scheduler.WorkbenchScheduler(db_path, workers, lease="legacy-test")
+    with sqlite3.connect(db_path) as conn:
+        columns = {row[1] for row in conn.execute("PRAGMA table_info(wb_queue)")}
+    assert {"pid_created", "lock_key"} <= columns
 
 
 def test_scheduler_queue_concurrency_and_exclusive_write(tmp_path: Path):
@@ -62,6 +101,76 @@ def test_scheduler_queue_concurrency_and_exclusive_write(tmp_path: Path):
     # Wait for completion
     time.sleep(1.0)
     assert set(results) == {"task1", "task2", "task3"}
+
+
+def test_workspace_lock_allows_parallel_reads_and_excludes_writers(tmp_path: Path):
+    db_path = tmp_path / "workspace_lock.sqlite3"
+    reader_started = [threading.Event(), threading.Event()]
+    release_readers = threading.Event()
+    writer_started = threading.Event()
+    release_writer = threading.Event()
+    other_writer_started = threading.Event()
+    later_reader_started = threading.Event()
+
+    def reader(index):
+        def run():
+            reader_started[index].set()
+            assert release_readers.wait(3)
+        return run
+
+    def writer():
+        writer_started.set()
+        assert release_writer.wait(3)
+
+    def other_writer():
+        other_writer_started.set()
+
+    def later_reader():
+        later_reader_started.set()
+
+    with ThreadPoolExecutor(max_workers=5) as workers:
+        sch = scheduler.WorkbenchScheduler(db_path, workers, lease="workspace-test")
+        sch.set_config(5)
+        try:
+            first = sch.enqueue(
+                "main_agent_subtask", "read-1", "repo", reader(0),
+                exclusive_write=False, lock_key="worktree:a",
+            )
+            second = sch.enqueue(
+                "main_agent_subtask", "read-2", "repo", reader(1),
+                exclusive_write=False, lock_key="worktree:a",
+            )
+            assert first["status"] == "running" and second["status"] == "running"
+            assert all(event.wait(2) for event in reader_started)
+
+            blocked_writer = sch.enqueue(
+                "main_agent_subtask", "write-a", "repo", writer,
+                exclusive_write=True, lock_key="worktree:a",
+            )
+            other_repo_writer = sch.enqueue(
+                "main_agent_subtask", "write-b", "repo", other_writer,
+                exclusive_write=True, lock_key="worktree:b",
+            )
+            later_reader = sch.enqueue(
+                "main_agent_subtask", "read-later", "repo", later_reader,
+                exclusive_write=False, lock_key="worktree:a",
+            )
+            assert other_writer_started.wait(2)
+            assert other_repo_writer["status"] == "running"
+            time.sleep(0.1)
+            assert not writer_started.is_set()
+            assert not later_reader_started.is_set()
+            assert blocked_writer["status"] == "queued"
+            assert later_reader["status"] == "queued"
+
+            release_readers.set()
+            assert writer_started.wait(2)
+            assert not later_reader_started.is_set()
+            release_writer.set()
+            assert later_reader_started.wait(2)
+        finally:
+            release_readers.set()
+            release_writer.set()
 
 
 def test_submit_failure_releases_slot_and_write_lock_without_running_rejected_work(tmp_path, monkeypatch):

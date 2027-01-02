@@ -679,7 +679,7 @@ def _delegation_tools() -> list[dict]:
                         },
                         "include_diff": {
                             "type": "boolean",
-                            "description": "需要整合独立 Worktree 改动时返回差异；默认只返回摘要",
+                            "description": "需要核对当前 Worktree 的实际 Git 改动时返回差异；默认只返回摘要",
                         },
                     },
                 },
@@ -4703,6 +4703,7 @@ def _main_executor_context(agent: dict, catalog: dict) -> dict:
 TASK_STATUS_LABELS = {
     "queued": "排队中",
     "running": "执行中",
+    "blocked": "已暂停",
     "done": "执行器已返回",
     "failed": "执行失败",
     "cancelled": "已取消",
@@ -5950,7 +5951,16 @@ def _subtask_prompt(
     if base_commit:
         lines.append(f"- 基准提交：{base_commit}")
     if isolated:
-        lines.append("- 这是独立隔离工作区；只在此处修改，完成后由主 Agent 查看差异并整合，不要提交、推送或改动父工作区。")
+        lines.append(
+            "- 这是独立隔离工作区；只在此处修改，完成后由主 Agent 查看差异并整合，"
+            "不要提交、推送、合并、变基、重置或改动父工作区。"
+        )
+    else:
+        lines.append(
+            "- 这是当前需求的唯一共享 Worktree；主 Agent 和其他子 Agent 使用同一目录、"
+            "分支及未提交修改。直接在当前目录工作，不创建或切换 Worktree，也不执行 "
+            "Commit、Push、Merge、Rebase、Reset。"
+        )
     if agent.get("conflict_mode") in CONFLICT_GIT_ISOLATION_MODES:
         lines.append("- 本子任务禁止访问远端 Git，只能在当前隔离工作区内执行本地 Git 与验证命令。")
     lines.extend([
@@ -5987,7 +5997,10 @@ def _workspace_change_map(worktree_path: str) -> dict[str, str]:
         path = str(row.get("path") or "").replace("\\", "/")
         if not path:
             continue
-        result[path] = str(row.get("status") or row.get("code") or "M")
+        status = str(row.get("status") or row.get("code") or "M")
+        if row.get("untracked") or status == "??":
+            status = "A"
+        result[path] = status
     return result
 
 
@@ -6180,6 +6193,19 @@ def _new_subtask_workspace(connect, agent: dict, task_id: str) -> tuple[str, str
     return str(Path(created["path"]).resolve()), str(created.get("start_sha") or base_commit)
 
 
+def _workspace_lock_key(agent: dict) -> str:
+    if str(agent.get("conflict_mode") or "") in CONFLICT_GIT_ISOLATION_MODES:
+        return ""
+    raw = str(agent.get("worktree_path") or agent.get("workspace_path") or "").strip()
+    if not raw:
+        return ""
+    try:
+        path = os.path.normcase(str(Path(raw).resolve(strict=False)))
+    except (OSError, ValueError):
+        path = os.path.normcase(raw)
+    return f"worktree:{path}"
+
+
 def _register_active_subtask(task_id: str, agent_id: str) -> dict:
     with _ACTIVE_SUBTASKS_LOCK:
         entry = _ACTIVE_SUBTASKS.get(task_id)
@@ -6270,7 +6296,8 @@ def _settle_agent_subtasks(
     error: str,
 ) -> int:
     rows = conn.execute(
-        "SELECT * FROM wb_main_agent_task WHERE agent_id=? AND status IN ('queued','running')",
+        "SELECT * FROM wb_main_agent_task "
+        "WHERE agent_id=? AND status IN ('queued','running','blocked')",
         (agent_id,),
     ).fetchall()
     timestamp = now()
@@ -6280,7 +6307,7 @@ def _settle_agent_subtasks(
             """
             UPDATE wb_main_agent_task
             SET status=?, error=?, finished=?, updated=?
-            WHERE id=? AND status IN ('queued','running')
+            WHERE id=? AND status IN ('queued','running','blocked')
             """,
             (status, error, timestamp, timestamp, row["id"]),
         )
@@ -6290,13 +6317,13 @@ def _settle_agent_subtasks(
             conn.execute(
                 """
                 UPDATE wb_queue
-                SET status=CASE WHEN status='queued' THEN 'cancelled' ELSE 'cancelling' END,
-                    ended=CASE WHEN status='queued' THEN ? ELSE ended END,
+                SET status=CASE WHEN status IN ('queued','paused') THEN 'cancelled' ELSE 'cancelling' END,
+                    ended=CASE WHEN status IN ('queued','paused') THEN ? ELSE ended END,
                     cancel_requested=CASE WHEN cancel_requested='' THEN ? ELSE cancel_requested END,
-                    error=CASE WHEN status='queued' THEN ? ELSE error END,
-                    wait_reason=CASE WHEN status='queued' THEN '已取消' ELSE wait_reason END
+                    error=CASE WHEN status IN ('queued','paused') THEN ? ELSE error END,
+                    wait_reason=CASE WHEN status IN ('queued','paused') THEN '已取消' ELSE wait_reason END
                 WHERE kind='main_agent_subtask' AND item_id=?
-                  AND status IN ('queued','running','cancelling')
+                  AND status IN ('queued','paused','running','cancelling')
                 """,
                 (timestamp, timestamp, error, row["id"]),
             )
@@ -6576,7 +6603,10 @@ def _queue_subtask_completion_notice(
     excerpt = _result_excerpt(task.get("result"), limit=1600)
     if excerpt:
         lines.append("结果摘要：" + excerpt)
-    lines.append("完整过程可在子任务详情查看；需要整合独立工作区改动时可调用 list_tasks(include_diff=true)。")
+    lines.append(
+        "完整过程可在子任务详情查看；需要核对当前 Worktree 的实际改动时，"
+        "可调用 list_tasks(include_diff=true)。"
+    )
     metadata = {
         "event": "subtask_result",
         "delivery": "queue",
@@ -6596,6 +6626,57 @@ def _queue_subtask_completion_notice(
         ),
     )
     return notice_id if inserted.rowcount == 1 else ""
+
+
+def _pause_following_write_tasks(
+    conn,
+    agent_id: str,
+    failed_task_id: str,
+    *,
+    cancelled: bool = False,
+) -> list[str]:
+    if _is_conflict_parent(agent_id):
+        return []
+    current = conn.execute(
+        "SELECT rowid, permission FROM wb_main_agent_task WHERE id=? AND agent_id=?",
+        (failed_task_id, agent_id),
+    ).fetchone()
+    if not current or current["permission"] != "code":
+        return []
+    rows = conn.execute(
+        """
+        SELECT * FROM wb_main_agent_task
+        WHERE agent_id=? AND permission='code' AND status='queued' AND rowid>?
+        ORDER BY rowid ASC
+        """,
+        (agent_id, current["rowid"]),
+    ).fetchall()
+    reason = (
+        "前序写任务已取消，后续写任务已暂停；请主 Agent 检查现场后决定重新派发。"
+        if cancelled
+        else "前序写任务失败，后续写任务已暂停；请主 Agent 检查现场后决定重新派发。"
+    )
+    paused: list[str] = []
+    timestamp = now()
+    for row in rows:
+        updated = conn.execute(
+            "UPDATE wb_main_agent_task SET status='blocked', error=?, updated=? "
+            "WHERE id=? AND status='queued'",
+            (reason, timestamp, row["id"]),
+        )
+        if updated.rowcount != 1:
+            continue
+        conn.execute(
+            "UPDATE wb_queue SET status='paused', wait_reason=? "
+            "WHERE kind='main_agent_subtask' AND item_id=? AND status='queued'",
+            (reason, row["id"]),
+        )
+        task = dict(row)
+        task["status"] = "blocked"
+        task["error"] = reason
+        _record_subtask_status(conn, agent_id, task, "blocked")
+        paused.append(str(row["id"]))
+    return paused
 
 
 def _ack_subtask_notifications(conn, agent_id: str, task_ids: list[str]) -> None:
@@ -6703,14 +6784,15 @@ def _run_subtask(connect, agent_id: str, task_id: str) -> None:
 
     def finish_execution_facts() -> None:
         nonlocal workspace_path, base_commit, isolated
-        if isolated:
+        if task.get("permission") == "code":
             after_changes = _workspace_change_map(workspace_path)
             actual_changes = _workspace_change_list(before_changes, after_changes)
-            since_base = _workspace_changes_since_base(workspace_path, base_commit)
-            if since_base:
-                actual_changes = since_base
+            if isolated:
+                since_base = _workspace_changes_since_base(workspace_path, base_commit)
+                if since_base:
+                    actual_changes = since_base
             task_meta["file_changes"] = actual_changes
-            task_meta["workspace_changed"] = bool(actual_changes or since_base)
+            task_meta["workspace_changed"] = bool(actual_changes)
         else:
             task_meta["file_changes"] = list(task_meta.get("file_changes") or [])
             task_meta["workspace_changed"] = bool(task_meta["file_changes"])
@@ -6758,7 +6840,10 @@ def _run_subtask(connect, agent_id: str, task_id: str) -> None:
             conn.commit()
 
         try:
-            if task.get("permission") == "code":
+            conflict_isolation = (
+                str(agent.get("conflict_mode") or "") in CONFLICT_GIT_ISOLATION_MODES
+            )
+            if task.get("permission") == "code" and conflict_isolation:
                 workspace_path, base_commit = _new_subtask_workspace(
                     connect, agent, task_id,
                 )
@@ -6766,14 +6851,18 @@ def _run_subtask(connect, agent_id: str, task_id: str) -> None:
                 before_changes = _workspace_change_map(workspace_path)
             else:
                 workspace_path = str(agent.get("worktree_path") or "")
+                if task.get("permission") == "code":
+                    before_changes = _workspace_change_map(workspace_path)
+                base_commit = str(agent.get("base_commit") or "").strip()
                 if workspace_path and Path(workspace_path).is_dir():
-                    try:
-                        base_commit = repositories._git(
-                            Path(workspace_path),
-                            "rev-parse", "--verify", "HEAD^{commit}",
-                        ).decode("ascii").strip()
-                    except Exception:
-                        base_commit = ""
+                    if not base_commit:
+                        try:
+                            base_commit = repositories._git(
+                                Path(workspace_path),
+                                "rev-parse", "--verify", "HEAD^{commit}",
+                            ).decode("ascii").strip()
+                        except Exception:
+                            base_commit = ""
             task_meta = {
                 "workspace_path": workspace_path,
                 "base_commit": base_commit,
@@ -6949,6 +7038,10 @@ def _run_subtask(connect, agent_id: str, task_id: str) -> None:
                 )
                 if updated.rowcount == 1:
                     _record_subtask_status(conn, agent_id, final_task, status)
+                    if status in ("failed", "cancelled"):
+                        _pause_following_write_tasks(
+                            conn, agent_id, task_id, cancelled=status == "cancelled",
+                        )
                     if status in ("done", "failed"):
                         _queue_subtask_completion_notice(conn, agent_id, final_task)
                 conn.commit()
@@ -6989,6 +7082,10 @@ def _run_subtask(connect, agent_id: str, task_id: str) -> None:
                 )
                 if updated.rowcount == 1:
                     _record_subtask_status(conn, agent_id, final_task, status)
+                    if status in ("failed", "cancelled"):
+                        _pause_following_write_tasks(
+                            conn, agent_id, task_id, cancelled=status == "cancelled",
+                        )
                     if status == "failed":
                         _queue_subtask_completion_notice(conn, agent_id, final_task)
                 conn.commit()
@@ -7016,6 +7113,10 @@ def _run_subtask(connect, agent_id: str, task_id: str) -> None:
                         (status, error, now(), now(), task_id),
                     )
                     if updated.rowcount == 1 and row:
+                        if status in ("failed", "cancelled"):
+                            _pause_following_write_tasks(
+                                conn, agent_id, task_id, cancelled=status == "cancelled",
+                            )
                         _record_subtask_status(
                             conn, agent_id, {**dict(row), "status": status, "error": error}, status,
                         )
@@ -7042,7 +7143,7 @@ def _sync_subtask_from_queue(
     row = conn.execute(
         "SELECT * FROM wb_main_agent_task WHERE id=?", (task_id,),
     ).fetchone()
-    if not row or row["status"] not in ("queued", "running"):
+    if not row or row["status"] not in ("queued", "running", "blocked"):
         return 0
     if queue_status in ("cancelled", "stopped_dispatch"):
         status = "cancelled"
@@ -7058,7 +7159,7 @@ def _sync_subtask_from_queue(
         """
         UPDATE wb_main_agent_task
         SET status=?, error=?, finished=?, updated=?
-        WHERE id=? AND status IN ('queued','running')
+        WHERE id=? AND status IN ('queued','running','blocked')
         """,
         (status, reason, now(), now(), task_id),
     )
@@ -7066,6 +7167,10 @@ def _sync_subtask_from_queue(
         task = dict(row)
         task["status"] = status
         task["error"] = reason
+        if status in ("failed", "cancelled"):
+            _pause_following_write_tasks(
+                conn, str(row["agent_id"]), task_id, cancelled=status == "cancelled",
+            )
         _record_subtask_status(conn, row["agent_id"], task, status)
         if status == "failed":
             try:
@@ -7104,7 +7209,8 @@ def _recover_subtask_queue(connect, wb_scheduler) -> int:
             return 0
         rows = conn.execute(
             """
-            SELECT t.id, t.agent_id, t.title, t.metadata,
+            SELECT t.id, t.agent_id, t.title, t.metadata, t.permission,
+                   a.worktree_path,
                    COALESCE(a.repository_id, 'main-agent') AS repository_id
             FROM wb_main_agent_task t
             LEFT JOIN wb_main_agent a ON a.id=t.agent_id
@@ -7124,6 +7230,16 @@ def _recover_subtask_queue(connect, wb_scheduler) -> int:
             if not queue_row:
                 missing.append(dict(task))
                 continue
+            lock_key = _workspace_lock_key(dict(task))
+            exclusive_write = bool(
+                lock_key and str(task["permission"] or "") == "code"
+            )
+            if queue_row["status"] == "queued":
+                conn.execute(
+                    "UPDATE wb_queue SET lock_key=?, exclusive_write=? "
+                    "WHERE id=? AND status='queued'",
+                    (lock_key, 1 if exclusive_write else 0, queue_row["id"]),
+                )
             if queue_row["status"] == "interrupted" and "服务重启前仍在排队" in str(
                 queue_row["error"] or ""
             ):
@@ -7184,13 +7300,17 @@ def _recover_subtask_queue(connect, wb_scheduler) -> int:
 
     for task in missing:
         try:
+            lock_key = _workspace_lock_key(task)
             wb_scheduler.enqueue(
                 kind="main_agent_subtask",
                 item_id=str(task["id"]),
                 repository_id=str(task.get("repository_id") or "main-agent"),
                 runner=resolve_runner({"item_id": task["id"]}),
                 attempt_id="",
-                exclusive_write=False,
+                exclusive_write=bool(
+                    lock_key and str(task.get("permission") or "") == "code"
+                ),
+                lock_key=lock_key,
                 request_id="",
                 summary=f"子 Agent：{task.get('title') or task['id']}",
             )
@@ -7285,7 +7405,7 @@ def _task_result_view(
         "checks": facts["checks"],
         "exit_code": facts["exit_code"],
     }
-    if include_diff and facts.get("workspace_isolated"):
+    if include_diff and view["workspace_path"]:
         diff = _subtask_workspace_diff(
             str(view["workspace_path"] or ""),
             str(facts.get("base_commit") or ""),
@@ -7515,13 +7635,17 @@ def _execute_tool(
         dispatched[key] = result["task_id"]
         try:
             if wb_scheduler is not None and hasattr(wb_scheduler, "enqueue"):
+                queue_lock_key = _workspace_lock_key(agent)
                 queue_row = wb_scheduler.enqueue(
                     kind="main_agent_subtask",
                     item_id=result["task_id"],
                     repository_id=str(agent.get("repository_id") or "main-agent"),
                     runner=lambda: _run_subtask(connect, agent["id"], result["task_id"]),
                     attempt_id=message_id,
-                    exclusive_write=False,
+                    exclusive_write=bool(
+                        queue_lock_key and result.get("permission") == "code"
+                    ),
+                    lock_key=queue_lock_key,
                     request_id=result["task_id"],
                     summary=f"子 Agent：{result.get('title') or result['task_id']}",
                 )

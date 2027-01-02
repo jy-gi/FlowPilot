@@ -478,6 +478,7 @@ export function subtaskStatusLabel(status) {
   const state = String(status || 'queued')
   if (state === 'failed' || state === 'error') return '执行失败'
   if (state === 'timeout') return '执行超时'
+  if (state === 'blocked') return '已暂停'
   return statusOf({status: state}).label
 }
 
@@ -1979,6 +1980,7 @@ export function createMainAgents(React, glass, Choice) {
         running: '正在执行',
         done: '已完成',
         failed: '执行失败',
+        blocked: '等待主 Agent 处理',
       }[meta.status] || meta.status || '状态更新'
       detail = [
         meta.title || meta.task_id || '',
